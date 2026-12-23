@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qu&#7843;n l&yacute; camera</title>
+  <link rel="stylesheet" href="/dashboard/style.css">
+</head>
+<body>
+<main class="feed-admin">
+  <header class="masthead">
+    <a href="{% url 'dashboard' %}?mode=live">&larr; Tracking Live</a>
+    <form method="post" action="{% url 'camera_web:logout' %}">
+      {% csrf_token %}<button type="submit">&#272;&#259;ng xu&#7845;t</button>
+    </form>
+  </header>
+  <section class="workspace feed-panel">
+    {% if form %}
+      <h1>{% if editing %}S&#7917;a camera{% else %}Th&ecirc;m camera{% endif %}</h1>
+      <form method="post" class="feed-form">
+        {% csrf_token %}{{ form.as_p }}
+        <button class="primary" type="submit">L&#432;u</button>
+        <a href="{% url 'camera_web:list' %}">H&#7911;y</a>
+      </form>
+    {% else %}
+      <div class="feed-heading">
+        <div><h1>Qu&#7843;n l&yacute; camera</h1><p>Video t&#7915; ngu&#7891;n <strong>cam1</strong> hi&#7875;n th&#7883; tr&ecirc;n dashboard Live.</p></div>
+        {% if perms.cameras.add_camerafeed %}<a href="{% url 'camera_web:add' %}">+ Th&ecirc;m camera</a>{% endif %}
+      </div>
+      <ul class="feed-list">
+        {% for feed in feeds %}
+          <li>
+            <div><strong>{{ feed.name }}</strong><br><small>{{ feed.code }} &middot; {% if feed.enabled %}&#272;ang b&#7853;t{% else %}&#272;&atilde; t&#7855;t{% endif %}</small></div>
+            <div class="feed-actions">
+              {% if feed.enabled %}<a href="{{ feed.player_url }}" target="_blank" rel="noopener noreferrer">Xem video</a>{% endif %}
+              {% if perms.cameras.change_camerafeed %}<a href="{% url 'camera_web:edit' feed.pk %}">S&#7917;a</a>{% endif %}
+              {% if perms.cameras.delete_camerafeed %}
+                <details>
+                  <summary>X&oacute;a</summary>
+                  <form method="post" action="{% url 'camera_web:delete' feed.pk %}">
+                    {% csrf_token %}<button type="submit">X&aacute;c nh&#7853;n x&oacute;a</button>
+                  </form>
+                </details>
+              {% endif %}
+            </div>
+          </li>
+        {% empty %}<li>Ch&#432;a c&oacute; ngu&#7891;n video.</li>{% endfor %}
+      </ul>
+    {% endif %}
+  </section>
+</main>
+</body>
+</html>

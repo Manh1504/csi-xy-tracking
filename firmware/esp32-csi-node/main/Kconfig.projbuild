@@ -1,0 +1,89 @@
+menu "CSI Node Configuration"
+
+    config CSI_NODE_ID
+        int "Node ID (0-255)"
+        default 1
+        range 0 255
+        help
+            Unique identifier for this ESP32 CSI node.
+
+    config CSI_TARGET_IP
+        string "Aggregator IP address"
+        default "192.168.1.100"
+        help
+            IP address of the UDP aggregator host.
+
+    config CSI_TARGET_PORT
+        int "Aggregator UDP port"
+        default 5005
+        range 1024 65535
+        help
+            UDP port the aggregator listens on.
+
+    config CSI_SEND_QUEUE_DEPTH
+        int "UDP send queue depth (frames)"
+        default 32
+        range 1 64
+        help
+            Application-owned serialized frames waiting for the sender task.
+            Each slot uses about 2 KiB (32 slots ~ 68 KiB of heap). New frames
+            are dropped when full; half the slots are reserved for frames from
+            the associated AP.
+
+    config CSI_SEND_MAX_FPS
+        int "Maximum UDP sending rate (frames per second)"
+        default 150
+        range 1 1000
+        help
+            Upper bound on send attempts. The sender waits
+            1 + ceil(FREERTOS_HZ / MAX_FPS) ticks between frames, so the real
+            ceiling depends on the tick rate: with FREERTOS_HZ=100 any value
+            above 100 still gives at most 50 Hz; with FREERTOS_HZ=1000 a value
+            of 150 gives 125 Hz. Failed sends also consume a rate slot and
+            trigger bounded exponential backoff. Frames are not retried.
+
+    config CSI_WIFI_SSID
+        string "WiFi SSID"
+        default ""
+        help
+            SSID of the WiFi network to connect to.
+
+    config CSI_WIFI_PASSWORD
+        string "WiFi Password"
+        default ""
+        help
+            Password for the WiFi network. Leave empty for open networks.
+
+    config CSI_WIFI_BSSID
+        string "Optional WiFi AP BSSID"
+        default ""
+        help
+            Pin this station to one AP (six colon-separated hexadecimal octets).
+            Leave empty to let WiFi choose an AP for the configured SSID.
+            A pinned node uses the build-configured SSID and password, not
+            the WiFi settings in NVS, and does not fall back to a different AP.
+
+    config CSI_WIFI_CHANNEL
+        int "WiFi Channel (1-13)"
+        default 6
+        range 1 13
+        help
+            WiFi channel to listen on for CSI data.
+
+    config CSI_BLE_TEST_ENABLED
+        bool "Enable local BLE test beacon (experimental)"
+        depends on BT_ENABLED && BT_NIMBLE_ENABLED && BT_NIMBLE_ROLE_BROADCASTER
+        default n
+        help
+            Advertise a non-connectable local test beacon after CSI starts.
+            This is not a Find My accessory.
+
+    config CSI_BLE_TEST_NAME
+        string "Local BLE test beacon name override"
+        depends on CSI_BLE_TEST_ENABLED
+        default ""
+        help
+            Leave empty to advertise CSI-TEST-<runtime node id>.
+            This only changes the BLE name, not the CSI node ID.
+
+endmenu

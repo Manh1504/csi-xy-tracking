@@ -1,0 +1,19 @@
+# Sanitized, tracked build defaults. Supply deployment credentials via NVS.
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESP_WIFI_CSI_ENABLED=y
+CONFIG_CSI_WIFI_SSID=""
+CONFIG_CSI_WIFI_PASSWORD=""
+CONFIG_CSI_TARGET_IP="192.168.1.100"
+CONFIG_CSI_TARGET_PORT=5105
+CONFIG_CSI_NODE_ID=1
+CONFIG_CSI_WIFI_CHANNEL=6
+# Stage 2 (PLAN.md): raise the per-board CSI rate.
+# Sender pacing is 1 + ceil(FREERTOS_HZ / MAX_FPS) ticks per frame:
+#   HZ=100,  FPS=50  -> 3 ticks = 30 ms -> ~33 Hz  (old build, measured ~31 Hz)
+#   HZ=100,  FPS=150 -> 2 ticks = 20 ms -> 50 Hz   (FPS alone is not enough)
+#   HZ=1000, FPS=150 -> 8 ticks =  8 ms -> 125 Hz
+# NOTE: defaults apply only to a fresh sdkconfig; delete an existing sdkconfig first.
+CONFIG_FREERTOS_HZ=1000
+CONFIG_CSI_SEND_QUEUE_DEPTH=32
+CONFIG_CSI_SEND_MAX_FPS=150
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y

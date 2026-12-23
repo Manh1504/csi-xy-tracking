@@ -1,0 +1,13 @@
+**
+!Dockerfile.tracking
+!requirements-tracking.txt
+!tracking/
+!tracking/**
+!capture/
+!capture/csi_capture/
+!capture/csi_capture/**
+!firmware/
+!firmware/esp32-csi-node/
+!firmware/esp32-csi-node/tests/
+!firmware/esp32-csi-node/tests/v2_frame.hex
+**/__pycache__/

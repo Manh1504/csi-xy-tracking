@@ -1,0 +1,94 @@
+x-db-env: &db-env
+  DB_HOST: db
+  DB_NAME: tracking
+  DB_USER: tracking
+  DB_PASSWORD_FILE: /run/tracking-secrets/postgres_password
+  DJANGO_SECRET_KEY_FILE: /run/tracking-secrets/django_secret_key
+
+services:
+  init:
+    build:
+      context: .
+      dockerfile: Dockerfile.tracking
+      target: backend
+    user: "0:0"
+    command: ["python", "-m", "tracking.bootstrap"]
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-}
+      API_TOKEN: ${API_TOKEN:-}
+    volumes:
+      - tracking-secrets:/run/tracking-secrets
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: tracking
+      POSTGRES_USER: tracking
+      POSTGRES_PASSWORD_FILE: /run/tracking-secrets/postgres_password
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    volumes:
+      - tracking-db:/var/lib/postgresql/data
+      - tracking-secrets:/run/tracking-secrets:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tracking -d tracking"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.tracking
+      target: backend
+    environment:
+      <<: *db-env
+      API_TOKEN_FILE: /run/tracking-secrets/api_token
+      LOCAL_DASHBOARD: ${LOCAL_DASHBOARD:-0}
+      TRACK_SESSION: ${TRACK_SESSION:-room-demo}
+      ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1}
+    command: ["sh", "-c", "python -m django migrate --noinput && exec gunicorn tracking.wsgi:application --bind 0.0.0.0:8000 --workers 2"]
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - tracking-secrets:/run/tracking-secrets:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/healthz', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  ai:
+    build:
+      context: .
+      dockerfile: Dockerfile.tracking
+      target: ai
+    environment:
+      <<: *db-env
+      TRACK_SESSION: ${TRACK_SESSION:-room-demo}
+      CSI_PORT: "5005"
+      CSI_ALLOWED_IPS: ${CSI_ALLOWED_IPS:-}
+      CAMERA_API_URL: ${CAMERA_API_URL:-}
+      CAMERA_API_MODE: ${CAMERA_API_MODE:-paged}
+      CAMERA_API_TOKEN: ${CAMERA_API_TOKEN:-}
+      WIFI_MODEL_PATH: ${WIFI_MODEL_PATH:-}
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${CSI_BIND_IP:-127.0.0.1}:${CSI_HOST_PORT:-5005}:5005/udp"
+    volumes:
+      - ./models:/models:ro
+      - tracking-secrets:/run/tracking-secrets:ro
+    restart: unless-stopped
+
+volumes:
+  tracking-db:
+  tracking-secrets:
