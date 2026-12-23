@@ -8,12 +8,12 @@
 | `csi_capture/process.py` | Theo `localization_export.rs` và `ml/csi_localization/data.py` | Lọc gói từ AP, bỏ trùng hoặc đảo thứ tự, ghép 2 board trên cùng lưới thời gian host, cắt cửa sổ |
 | `tests/test_frame.py` | Port test Rust | Dùng chung fixture `firmware/.../tests/v2_frame.hex` |
 
-Để thu và lưu vào PostgreSQL bằng Docker, xem [hướng dẫn chính](../README.md).
-Các lệnh bên dưới dùng để thu file và kiểm tra offline, không chạy cùng worker trên cùng cổng UDP.
+Các lệnh bên dưới dùng để thu file và kiểm tra offline. Chỉ chạy một bộ thu
+trên mỗi cổng UDP.
 
 ## Dùng
 
-### Thu dữ liệu cho định vị
+### Thu và xử lý dữ liệu CSI
 
 Chạy từ thư mục gốc với môi trường `HT`. Tắt bộ thu khác nếu đang dùng UDP 5005.
 Mỗi lệnh thu một lượt riêng, giữ `packets.jsonl` gốc và tự xuất
@@ -24,17 +24,16 @@ conda activate HT
 python -m capture.csi_capture.pipeline --collect 120
 ```
 
-Khi có tọa độ camera, chạy lại trên bản ghi đó (không cần thu CSI lại):
+Nếu đã có nhãn tọa độ XY đo từ bên ngoài, có thể ghép nhãn với bản ghi có sẵn:
 
 ```powershell
-python -m capture.csi_capture.pipeline --packets data/raw/csi-YYYYMMDD-HHMMSS/packets.jsonl --labels path/to/camera.csv
+python -m capture.csi_capture.pipeline --packets data/raw/csi-YYYYMMDD-HHMMSS/packets.jsonl --labels path/to/labels.csv
 ```
 
-Camera CSV cần các cột `timestamp_unix_s,x_m,y_m`. Dùng thời điểm chụp trên
-cùng đồng hồ với máy thu CSI, không dùng thời điểm chạy xong nhận dạng ảnh.
-Với khung không thấy người, giữ timestamp và để trống `x_m,y_m` để không
-nội suy xuyên qua đoạn mất dấu. Chỉ ghép nhãn gần cuối cửa sổ và không nội
-suy giữa hai khung cách nhau quá 100 ms. Bước này xuất `xy_windows.npz` với
+CSV cần các cột `timestamp_unix_s,x_m,y_m`. Dùng thời điểm đo trên cùng đồng hồ
+với máy thu CSI. Với mẫu không hợp lệ, giữ timestamp và để trống `x_m,y_m` để
+không nội suy xuyên qua đoạn thiếu nhãn. Chỉ ghép nhãn gần cuối cửa sổ và không
+nội suy giữa hai mẫu cách nhau quá 100 ms. Bước này xuất `xy_windows.npz` với
 `x` kích thước `(N, 6, 100, 47)` và `y_xy_m` kích thước `(N, 2)`.
 
 Mặc định, lấy một cửa sổ 1 giây mỗi 0,2 giây; mỗi board cần ít nhất 90% mốc
@@ -44,30 +43,28 @@ cờ `sample_valid`, `tone_valid`, kèm `age_ms`. Có thể chạy lại với `
 thu ở một tập, không chia ngẫu nhiên các cửa sổ chồng lấn. File LoFi và mô
 hình LoFi không dùng trực tiếp với đầu vào hai board này.
 
-```
+```powershell
 conda activate HT
-set PYTHONPATH=capture
 
 # Thu: in Hz từng board mỗi 5 s, ghi ra data/raw/csi-<time>/packets.jsonl
-python -m csi_capture receive --port 5105 --record-dir data/raw
+python -m capture.csi_capture receive --port 5005 --record-dir data/raw
 
 # Đo 60 s với probe 10 ms
-python -m csi_capture receive --port 5105 --probe-ms 10 --duration-s 60
+python -m capture.csi_capture receive --port 5005 --probe-ms 10 --duration-s 60
 
 # Xem nhanh một bản ghi (cũng đọc được các bản ghi cũ của csi-room-sensing)
-python -m csi_capture summarize path/to/packets.jsonl
+python -m capture.csi_capture summarize path/to/packets.jsonl
 
 # Test
 python -m pytest capture/tests -q
 ```
 
-Cổng UDP phải khớp `target_port` đã nạp vào board. Stack Docker hiện dùng 5005 mặc định.
-Nếu chạy bộ thu CLI riêng, chỉ định cổng đã cấu hình trên board.
+Cổng UDP phải khớp `target_port` đã nạp vào board; chỉ định `--port` nếu khác 5005.
 
 Trong Python:
 
 ```python
-from csi_capture.process import load_packets, synchronized_grid, windows
+from capture.csi_capture.process import load_packets, synchronized_grid, windows
 streams, dropped = load_packets("packets.jsonl")            # {1: BoardStream, 2: BoardStream}
 sync = synchronized_grid(streams, rate_hz=30)               # 2 board, cùng lưới thời gian host
 for t_end, x in windows(sync, window_s=1.0, stride_s=0.1, rate_hz=30):

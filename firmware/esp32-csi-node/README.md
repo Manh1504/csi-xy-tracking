@@ -34,9 +34,9 @@ do not copy upstream `sdkconfig`, NVS images or credential-bearing build output.
 ## Configure And Flash
 
 Wi-Fi and UDP destination may be set through NVS, overriding compiled defaults.
-Use the Docker host's **LAN IPv4**, not `127.0.0.1`. Match the host UDP port
-`CSI_HOST_PORT` (5005 by default); the firmware build defaults must be updated
-if they differ. Set both boards to the same AP and give them IDs 1 and 2.
+Use the capture PC's **LAN IPv4**, not `127.0.0.1`. Match the capture CLI's
+`--port` to the UDP destination configured on the board. Set both boards to the
+same AP and give them IDs 1 and 2.
 A board with existing NVS settings keeps them after an app-only update.
 
 Set `CONFIG_CSI_WIFI_BSSID` in a private board-specific build config to pin the
@@ -62,9 +62,9 @@ replace bootloader/partitions, or flash hardware without operator approval.
 ## Verify
 
 Check serial logs for Wi-Fi IP, runtime node ID and UDP target. Allow inbound UDP
-on the selected host port using an appropriately scoped firewall rule. Query
-`/api/status` and `/api/csi` as described in the [backend guide](../../tracking/README.md)
-to confirm packets from both boards. A healthy backend alone does not verify board traffic.
+on the selected host port using an appropriately scoped firewall rule. Run the
+[CSI receiver](../../capture/README.md) and check that it reports packets from
+both boards.
 
 The firmware currently stops Wi-Fi reconnect attempts after ten failures. A long
 AP outage may require a board restart; this limitation is not fixed by moving
