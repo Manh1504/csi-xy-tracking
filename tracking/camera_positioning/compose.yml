@@ -1,0 +1,58 @@
+name: camera-positioning-v2
+services:
+  ai:
+    build:
+      context: .
+      dockerfile: ai/Dockerfile
+    init: true
+    restart: unless-stopped
+    user: "${APP_UID:?run bash start.sh}:${APP_GID:?run bash start.sh}"
+    group_add:
+      - "${VIDEO_GID:?run bash start.sh}"
+    devices:
+      - "${VIDEO_DEVICE:-/dev/video0}:/dev/video0"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      AI_BIND: 0.0.0.0
+      CAMERA_DEVICE: /dev/video0
+      CAMERA_WIDTH: "${CAMERA_WIDTH:-1920}"
+      CAMERA_HEIGHT: "${CAMERA_HEIGHT:-1080}"
+      CAMERA_FPS: "${CAMERA_FPS:-30}"
+      MODEL_PATH: "/models/${MODEL_FILE:-yolo11n.pt}"
+      INFERENCE_DEVICE: cpu
+      CONFIDENCE: "${CONFIDENCE:-0.45}"
+      POSITION_MODE: "${POSITION_MODE:-auto}"
+      MAX_INFERENCE_FPS: "${MAX_INFERENCE_FPS:-20}"
+      AI_TOKEN_FILE: /secrets/ai_token.txt
+      CALIBRATION_FILE: /state/calibration.json
+      RESULTS_DIR: /results
+    volumes:
+      - ./models:/models:ro
+      - ./runtime/ai_token.txt:/secrets/ai_token.txt:ro
+      - ./runtime/state:/state
+      - ./results:/results
+    stop_grace_period: 20s
+    logging:
+      options: {max-size: "10m", max-file: "3"}
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    init: true
+    restart: unless-stopped
+    user: "${APP_UID:?run bash start.sh}:${APP_GID:?run bash start.sh}"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: [ai]
+    environment:
+      BACKEND_BIND: 0.0.0.0
+      BACKEND_PORT: "28765"
+      AI_URL: http://ai:8001
+      AI_TOKEN_FILE: /secrets/ai_token.txt
+    volumes:
+      - ./runtime/ai_token.txt:/secrets/ai_token.txt:ro
+    ports:
+      - "127.0.0.1:${POSITION_PORT:-28766}:28765"
+    logging:
+      options: {max-size: "10m", max-file: "3"}

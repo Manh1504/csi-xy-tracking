@@ -1,0 +1,15 @@
+# Optional, only with working NVIDIA Container Toolkit. Test CPU first.
+services:
+  ai:
+    build:
+      args:
+        TORCH_CHANNEL: cu128
+    environment:
+      INFERENCE_DEVICE: "0"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

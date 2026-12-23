@@ -1,0 +1,93 @@
+"""Localhost-only backend. No user login; AI transport auth is automatic."""
+import os
+import re
+from pathlib import Path
+from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
+from urllib.error import HTTPError, URLError
+from shared.http import Server, Handler, token_file
+
+READ_PATHS={"/health","/latest","/data","/view","/tracking.jpg","/raw","/raw.jpg"}
+ROOT=Path(__file__).resolve().parent
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):
+        return None
+
+def handler_for(ai_url,ai_token):
+    opener=build_opener(ProxyHandler({}),NoRedirect())
+    class BackendHandler(Handler):
+        def allowed(self):
+            # Compose publishes only on host loopback. A local Host check also
+            # blocks browser DNS rebinding. Do not expose this service to LAN.
+            host=self.headers.get("Host","").lower()
+            if not re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?",host):
+                self.json(403,{"error":"local_access_only"})
+                return False
+            origin=self.headers.get("Origin")
+            if (origin and origin!=f"http://{host}") or self.headers.get("Sec-Fetch-Site")=="cross-site":
+                self.json(403,{"error":"cross_origin_denied"})
+                return False
+            return True
+        def proxy(self,path,body=None):
+            headers={"Authorization":"Bearer "+ai_token}
+            if body is not None:
+                headers["Content-Type"]="application/json"
+            req=Request(ai_url.rstrip("/")+path,data=body,headers=headers,method="POST" if body is not None else "GET")
+            try:
+                try:
+                    res=opener.open(req,timeout=4)
+                except HTTPError as e:
+                    res=e
+                with res:
+                    data=res.read(12*1024*1024+1)
+                    if len(data)>12*1024*1024:
+                        return self.json(502,{"error":"ai_response_too_large"})
+                    extra={k:res.headers[k] for k in ("X-Frame-Id","X-Captured-At","X-Run-Id") if k in res.headers}
+                    if res.status in (401,403):
+                        return self.json(502,{"error":"ai_auth_failed"})
+                    return self.send_bytes(res.status,data,res.headers.get("Content-Type","application/json"),extra)
+            except (OSError,URLError,TimeoutError):
+                return self.json(503,{"error":"ai_unavailable","status":"source_lost","records":[]})
+        def do_GET(self):
+            if not self.allowed():
+                return
+            path=self.route().path
+            if path in ("/","/tracking"):
+                return self.send_bytes(200,(ROOT/"index.html").read_bytes(),"text/html; charset=utf-8",
+                    {"Content-Security-Policy":"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"})
+            if path in ("/app.js","/style.css"):
+                return self.send_bytes(200,(ROOT/path[1:]).read_bytes(),"text/javascript; charset=utf-8" if path.endswith(".js") else "text/css; charset=utf-8")
+            if path not in READ_PATHS:
+                return self.json(404,{"error":"not_found"})
+            return self.proxy(path+("?" + self.route().query if self.route().query else ""))
+        def do_POST(self):
+            if not self.allowed():
+                return
+            if self.route().path!="/calibration":
+                return self.json(404,{"error":"not_found"})
+            try:
+                import json
+                data=json.dumps(self.read_json(),allow_nan=False).encode()
+            except (ValueError,TypeError):
+                return self.json(400,{"error":"invalid_json"})
+            return self.proxy("/calibration",data)
+    return BackendHandler
+
+def main():
+    ai_token=token_file(os.environ["AI_TOKEN_FILE"])
+    bind=os.getenv("BACKEND_BIND","127.0.0.1")
+    # 0.0.0.0 is used only inside the Docker container, never a native host.
+    if bind!="127.0.0.1" and not (bind=="0.0.0.0" and Path("/.dockerenv").exists()):
+        raise SystemExit("Backend must be local-only (Docker loopback port mapping or native localhost)")
+    srv=Server((bind,int(os.getenv("BACKEND_PORT","28765"))),
+               handler_for(os.getenv("AI_URL","http://127.0.0.1:8001"),ai_token))
+    print("Backend ready",flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+if __name__=="__main__":
+    main()

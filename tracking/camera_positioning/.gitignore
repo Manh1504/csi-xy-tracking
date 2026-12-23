@@ -1,0 +1,37 @@
+# Local configuration, secrets and keys
+.env
+.env.*
+!.env.example
+*.env
+*.env.*
+!*.env.example
+*token*.txt
+*.pem
+*.key
+secrets/
+runtime*/
+results*/
+calibration*.json
+# Model weights, databases, captured media
+*.pt
+*.pth
+*.onnx
+*.engine
+*.safetensors
+*.sqlite3*
+*.db
+*.db-*
+*.jpg
+*.jpeg
+*.png
+*.mp4
+*.avi
+*.mkv
+# Generated files
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.log
+*.zip
