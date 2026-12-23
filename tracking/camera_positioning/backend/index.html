@@ -12,6 +12,11 @@
 <div class="cal-controls"><label>A–B (m)<input id="width" type="number" min="0.01" step="0.01" value="4"></label><label>A–D (m)<input id="depth" type="number" min="0.01" step="0.01" value="4"></label><button id="reset" class="secondary">Xóa điểm</button><button id="save" disabled>Lưu calibration</button><button id="cancel" class="secondary">Hủy</button></div><p id="calmsg" role="status"></p></div>
 </article>
 <article class="panel"><div class="panel-head"><h2>Vị trí realtime</h2><span id="calstate" class="muted">Chưa calibration</span></div>
+<section class="recording-controls" aria-label="Ghi CSI">
+<div class="recording-buttons"><button id="record-start" type="button" disabled>Bắt đầu CSI</button><button id="record-stop" type="button" class="secondary" disabled>Dừng CSI</button></div>
+<div class="recording-readout"><span id="record-status" class="pill" role="status">Đang kết nối…</span><span id="record-count">— gói CSI</span></div>
+<p id="record-message" class="muted" role="status"></p>
+</section>
 <div class="position-results">
 <section class="position-result" aria-labelledby="csi-title">
 <h3 id="csi-title">CSI độc lập</h3><span id="csi-status" class="pill" role="status">Chưa có dữ liệu</span>
@@ -19,7 +24,7 @@
 </section>
 <section class="position-result" aria-labelledby="fusion-title">
 <h3 id="fusion-title">Hợp nhất</h3><span id="fusion-status" class="pill" role="status">Chưa có dữ liệu</span>
-<dl><dt>X</dt><dd id="fusion-x">—</dd><dt>Y</dt><dd id="fusion-y">—</dd><dt>Timestamp</dt><dd id="fusion-time">—</dd><dt>Độ lệch thời gian</dt><dd id="fusion-delta">—</dd><dt>Khoảng cách</dt><dd id="fusion-distance">—</dd></dl>
+<dl><dt>X</dt><dd id="fusion-x">—</dd><dt>Y</dt><dd id="fusion-y">—</dd><dt>Timestamp</dt><dd id="fusion-time">—</dd><dt title="Độ lệch thời gian">Độ lệch thời gian</dt><dd id="fusion-delta">—</dd><dt title="Khoảng cách">Khoảng cách</dt><dd id="fusion-distance">—</dd></dl>
 </section>
 </div>
 <canvas id="map" width="520" height="520" aria-label="Bản đồ tọa độ x y theo mét"></canvas>

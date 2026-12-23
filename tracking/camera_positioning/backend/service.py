@@ -18,9 +18,17 @@ class NoRedirect(HTTPRedirectHandler):
 def handler_for(ai_url,ai_token,csi_url=None,shared_frame=False):
     opener=build_opener(ProxyHandler({}),NoRedirect())
 
-    def read_live(url, path, timeout, limit):
-        req=Request(url.rstrip("/")+path,headers={"Authorization":"Bearer "+ai_token})
-        with opener.open(req,timeout=timeout) as response:
+    def read_live(url, path, timeout, limit, body=None, accept_unavailable=False):
+        req=Request(url.rstrip("/")+path,data=body,
+                    headers={"Authorization":"Bearer "+ai_token,"Content-Type":"application/json"})
+        try:
+            response=opener.open(req,timeout=timeout)
+        except HTTPError as exc:
+            if not accept_unavailable or exc.code!=503:
+                exc.close()
+                raise
+            response=exc
+        with response:
             data=response.read(limit+1)
         if len(data)>limit:
             raise ValueError("upstream response too large")
@@ -89,7 +97,7 @@ def handler_for(ai_url,ai_token,csi_url=None,shared_frame=False):
                 csi={"status":"disabled"}
                 if csi_url:
                     try:
-                        csi=read_live(csi_url,"/latest",.5,16384)
+                        csi=read_live(csi_url,"/latest",.5,16384,accept_unavailable=True)
                     except (OSError,ValueError,RecursionError):
                         csi={"status":"source_unavailable"}
                 return self.json(200,combine(camera,csi,now_ms(),shared_frame))
@@ -99,12 +107,30 @@ def handler_for(ai_url,ai_token,csi_url=None,shared_frame=False):
         def do_POST(self):
             if not self.allowed():
                 return
-            if self.route().path!="/calibration":
+            path=self.route().path
+            if path not in ("/calibration","/recording"):
                 return self.json(404,{"error":"not_found"})
             try:
-                data=json.dumps(self.read_json(),allow_nan=False).encode()
+                body=self.read_json()
+                if path=="/recording" and (not isinstance(body,dict) or set(body)!={"action"}
+                        or body["action"] not in ("start","stop")):
+                    return self.json(400,{"error":"invalid_action"})
+                data=json.dumps(body,allow_nan=False).encode()
             except (ValueError,TypeError):
                 return self.json(400,{"error":"invalid_json"})
+            if path=="/recording":
+                if not csi_url:
+                    return self.json(503,{"error":"csi_disabled","recording":None})
+                try:
+                    reply=read_live(csi_url,"/recording",3,16384,data,accept_unavailable=True)
+                except (OSError,ValueError,RecursionError):
+                    return self.json(503,{"error":"csi_unavailable","recording":None})
+                recording=reply.get("recording")
+                if not isinstance(recording,dict):
+                    return self.json(503,{"error":"invalid_csi_response","recording":None})
+                if reply.get("error"):
+                    return self.json(503,{"error":"recording_failed","recording":recording})
+                return self.json(200,{"recording":recording})
             return self.proxy("/calibration",data)
     return BackendHandler
 

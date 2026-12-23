@@ -73,8 +73,21 @@ bash start.sh --csi-bind-ip 192.168.1.20 --csi-port 5005 --csi-model room.onnx -
 ```
 
 Thay IP bằng địa chỉ LAN thực, giới hạn firewall UDP cho hai board và không
-chạy bộ thu `capture` trên cùng IP/cổng. Service CSI chỉ giữ dữ liệu ngắn hạn
-trong RAM; CLI `capture` vẫn dùng riêng cho việc ghi gói thô.
+chạy bộ thu `capture` trên cùng IP/cổng.
+
+### Ghi phiên CSI từ dashboard
+
+- Mới khởi động: CSI chưa ghi dữ liệu và chưa dự đoán XY. Camera vẫn hoạt động độc lập.
+- **Bắt đầu CSI**: mở phiên SQLite và ghi payload UDP gốc, timestamp theo đồng hồ máy thu, IP và cổng nguồn. Nếu có model, dự đoán bắt đầu từ dữ liệu của phiên mới. Không có model thì vẫn ghi gói thô.
+- **Dừng CSI**: ghi nốt các gói đang chờ, đánh dấu thời điểm kết thúc, xóa kết quả CSI/hợp nhất trên dashboard và không ghi thêm gói. Đóng tab không tự dừng; bấm Dừng trước khi rời dashboard.
+
+Compose lưu tại `results/csi.sqlite3`; launcher native mặc định lưu tại
+`results_local/csi.sqlite3`. Bảng `sessions` chứa ID và thời gian bắt đầu/kết
+thúc; bảng `packets` chứa gói thô theo `session_id`. Bộ đếm lúc đang ghi bao
+gồm gói đang chờ commit; khi Dừng thành công, các gói đã được commit. Không
+có cơ chế tự xóa dữ liệu, nên kiểm tra dung lượng khi thu dài. Service khởi động
+lại ở trạng thái dừng; mất điện có thể mất batch đang chờ và để phiên chưa có
+`ended_at_ms`.
 
 Chỉ dùng `--shared-frame` sau khi xác nhận hai nguồn cùng gốc A, hướng trục
 X/Y, đơn vị mét và cùng người trong vùng theo dõi. Kiểm tra lại sau khi hiệu
@@ -106,7 +119,8 @@ Base URL: http://127.0.0.1:28766. Không Authorization header. Native local ho�
 | GET | /latest | tọa độ realtime |
 | GET | /data?after_id=0&limit=1000 | lịch sử phiên AI, cursor |
 | GET | /view?after_frame_id=-1 | JPEG base64 + records cùng frame |
-| GET | /combined?after_frame_id=-1 | Dữ liệu cùng frame như /view, kèm `csi` và `fusion`, dashboard dùng endpoint này |
+| GET | /combined?after_frame_id=-1 | Dữ liệu cùng frame như /view, kèm `csi`, `fusion` và `recording` |
+| POST | /recording | JSON `{"action":"start"}` hoặc `{"action":"stop"}`; trả trạng thái phiên ghi |
 | GET | /tracking.jpg | JPEG overlay + metadata trong headers |
 | GET | /raw.jpg | JPEG camera gốc |
 | GET | /raw | JSON ảnh gốc + kích thước và source_epoch |

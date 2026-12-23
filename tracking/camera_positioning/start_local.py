@@ -46,6 +46,7 @@ def main():
               CSI_URL="" if a.no_csi else f"http://127.0.0.1:{a.csi_http_port}",
               CSI_HTTP_PORT=str(a.csi_http_port),CSI_HTTP_BIND="127.0.0.1",
               CSI_BIND=str(a.csi_bind_ip),CSI_PORT=str(a.csi_port),CSI_MODEL_PATH=str(a.csi_model.resolve()),
+              CSI_DB_PATH=os.getenv("CSI_DB_PATH",str(ROOT/"results_local/csi.sqlite3")),
               CSI_SHARED_FRAME=str(int(a.shared_frame)),
               PYTHONPATH=os.pathsep.join(filter(None,(str(ROOT.parents[1]),os.getenv("PYTHONPATH")))),
               PYTHONUNBUFFERED="1")

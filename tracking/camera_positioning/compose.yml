@@ -73,9 +73,11 @@ services:
       CSI_PORT: "5005"
       CSI_MODEL_PATH: "/models/${CSI_MODEL_FILE:-room.onnx}"
       CSI_ALLOWED_IPS: "${CSI_ALLOWED_IPS:-}"
+      CSI_DB_PATH: /results/csi.sqlite3
     volumes:
       - ./models:/models:ro
       - ./runtime/ai_token.txt:/secrets/ai_token.txt:ro
+      - ./results:/results
     ports:
       - "${CSI_BIND_IP:-127.0.0.1}:${CSI_HOST_PORT:-5005}:5005/udp"
     logging:

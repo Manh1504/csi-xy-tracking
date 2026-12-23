@@ -1,4 +1,4 @@
-"""Receive ESP32 CSI and serve calibrated positions without recording packets."""
+"""Receive ESP32 CSI, with session-scoped recording and calibrated positions."""
 
 import logging
 import os
@@ -14,7 +14,9 @@ import numpy as np
 from capture.csi_capture.frame import FrameError, lltf47, parse
 from capture.csi_capture.pipeline import BOARDS, RATE, STEPS, STRIDE, window_features
 from capture.csi_capture.receiver import Peers, PROBE_PAYLOAD
-from shared.http import Handler, Server, authorized, token_file
+from shared.http import BadRequest, Handler, Server, authorized, token_file
+
+from .recording import DEFAULT_DB_PATH, SessionController
 
 LOG = logging.getLogger(__name__)
 FEATURE_VERSION = "lltf47-2board-amp-phase-detrended-v1"
@@ -27,6 +29,16 @@ HISTORY_AGE = 1.0
 HISTORY_LIMIT = 5
 
 
+def decode_sample(payload):
+    try:
+        frame = parse(payload)
+        if frame.node_id in BOARDS and frame.from_associated_ap:
+            return lltf47(frame)
+    except FrameError:
+        pass
+    return None
+
+
 class Streams:
     """Bounded LLTF histories in board order, using host monotonic receive time."""
 
@@ -34,14 +46,10 @@ class Streams:
         self.rows = {board: deque(maxlen=512) for board in BOARDS}
 
     def ingest(self, payload, now):
-        try:
-            frame = parse(payload)
-            if frame.node_id not in self.rows or not frame.from_associated_ap:
-                return False
-            sample = lltf47(frame)
-        except FrameError:
+        sample = decode_sample(payload)
+        if sample is None:
             return False
-        rows = self.rows[frame.node_id]
+        rows = self.rows[sample.node_id]
         if rows:
             when, previous = rows[-1]
             if sample.boot_id != previous.boot_id or now < when:
@@ -133,6 +141,18 @@ class Inference:
                 self.status = "model_error"
                 LOG.exception("Could not load the CSI model; continuing to receive CSI")
 
+    def ingest(self, payload, _peer, now, _received_at_ns):
+        return self.streams.ingest(payload, now)
+
+    def reset(self):
+        """Reset session history; callers must serialize this with UDP ingest and update."""
+        with self.lock:
+            self.streams = Streams()
+            self.samples.clear()
+            self.signal_until = self.next_inference = self.last_end = float("-inf")
+            if self.predict is not None:
+                self.status = "waiting_csi"
+
     def update(self, now):
         if self.predict is None:
             return
@@ -197,7 +217,27 @@ def handler_for(state, token):
                 return self.json(401, {"error": "unauthorized"})
             if self.route().path != "/latest":
                 return self.json(404, {"error": "not_found"})
-            return self.json(200, state.snapshot())
+            payload = state.snapshot()
+            recording = payload.get("recording")
+            if recording is not None and recording["error"] is not None:
+                return self.json(503, {"error": "recording_failed", "recording": recording})
+            return self.json(200, payload)
+
+        def do_POST(self):
+            if not authorized(self, token):
+                return self.json(401, {"error": "unauthorized"})
+            if self.route().path != "/recording":
+                return self.json(404, {"error": "not_found"})
+            try:
+                body = self.read_json()
+            except (BadRequest, RecursionError):
+                return self.json(400, {"error": "invalid_json"})
+            if not isinstance(body, dict) or body.keys() != {"action"} or body["action"] not in ("start", "stop"):
+                return self.json(400, {"error": "invalid_action"})
+            recording = state.change(body["action"])
+            if recording["error"] is not None:
+                return self.json(503, {"error": "recording_failed", "recording": recording})
+            return self.json(200, {"recording": recording})
 
     return CSIHandler
 
@@ -208,9 +248,10 @@ def receive(sock, state, allowed, stop):
     while not stop.is_set():
         try:
             payload, peer = sock.recvfrom(65535)
+            now = time.monotonic()
+            received_at_ns = time.time_ns()
             if not allowed or peer[0] in allowed:
-                now = time.monotonic()
-                if state.streams.ingest(payload, now):
+                if state.ingest(payload, peer, now, received_at_ns):
                     peers.observe(peer, now)
         except (socket.timeout, ConnectionResetError):
             pass
@@ -233,7 +274,9 @@ def main():
     udp_address = (os.getenv("CSI_BIND", "0.0.0.0"), int(os.getenv("CSI_PORT", "5005")))
     http_address = (os.getenv("CSI_HTTP_BIND", "127.0.0.1"), int(os.getenv("CSI_HTTP_PORT", "8002")))
     allowed = set(os.getenv("CSI_ALLOWED_IPS", "").replace(",", " ").split())
-    state = Inference(os.getenv("CSI_MODEL_PATH"))
+    state = SessionController(Inference(os.getenv("CSI_MODEL_PATH")),
+                              os.getenv("CSI_DB_PATH", DEFAULT_DB_PATH),
+                              lambda payload: decode_sample(payload) is not None)
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
@@ -250,6 +293,7 @@ def main():
                 LOG.info("CSI UDP listening on %s; HTTP on %s", sock.getsockname(), server.server_address)
                 receive(sock, state, allowed, stop)
             finally:
+                state.close()
                 server.shutdown()
                 http.join()
 

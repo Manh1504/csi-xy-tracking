@@ -4,7 +4,7 @@ import math
 MAX_GAP_MS = 150
 CSI_MAX_AGE_MS = 1000
 CAMERA_MAX_AGE_MS = 1500
-CSI_STATES = {"running", "waiting_csi", "model_missing", "model_error", "source_unavailable", "disabled"}
+CSI_STATES = {"running", "waiting_csi", "model_missing", "model_error", "source_unavailable", "disabled", "idle"}
 
 
 def finite(value):
@@ -22,6 +22,10 @@ def fresh(timestamp, now, max_age):
 def combine(camera, csi, now, shared_frame):
     status = csi.get("status")
     status = status if isinstance(status, str) and status in CSI_STATES else "source_unavailable"
+    recording = csi.get("recording")
+    recording = recording if isinstance(recording, dict) else None
+    if recording and recording.get("active") is False and not recording.get("error"):
+        status = "idle"
     samples = csi.get("samples")
     recent = []
     if status == "running":
@@ -31,14 +35,14 @@ def combine(camera, csi, now, shared_frame):
         if not recent:
             status = "stale"
     latest = max(recent, key=lambda p: p["timestamp_ms"], default=None)
-    result = {**camera, "csi": {"status": status, "position": latest, "aligned": shared_frame},
-              "fusion": {"status": "camera_unavailable", "position": None}}
+    result = {**camera, "recording": recording, "csi": {"status": status, "position": latest, "aligned": shared_frame},
+              "fusion": {"status": "csi_idle" if status == "idle" else "camera_unavailable", "position": None}}
     fused = result["fusion"]
     stamp = camera.get("timestamp_ms")
     if camera.get("status") in ("running", "uncalibrated", "calibration_mismatch") and not fresh(stamp, now, CAMERA_MAX_AGE_MS):
         result.update(status="stale", records=[], image_jpeg=None, unchanged=False)
         return result
-    if camera.get("status") != "running":
+    if camera.get("status") != "running" or status == "idle":
         return result
     rows = camera.get("records")
     if (camera.get("detected_people") != 1 or not isinstance(rows, list) or len(rows) != 1
