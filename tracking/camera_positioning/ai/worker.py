@@ -5,6 +5,7 @@ import time
 from contextlib import closing
 
 from shared.http import now_ms
+from ai.activity import Activity, posture_from_pose, partial_pose_hint
 
 def capture_loop(state, device, width, height, fps):
     import cv2
@@ -50,7 +51,7 @@ def foot_point(box,mode,ankles=None):
         return ((ankles[0][0]+ankles[1][0])/2,(ankles[0][1]+ankles[1][1])/2)
     return ((x1+x2)/2,y2)
 
-def render(cv2,frame,obs,geom,status,fid):
+def render(cv2,frame,obs,geom,status,fid,predicted=()):
     import numpy as np
     h,w=frame.shape[:2]
     scale=min(1.,1280/w,720/h)
@@ -66,10 +67,16 @@ def render(cv2,frame,obs,geom,status,fid):
     for ob in obs:
         x1,y1,x2,y2=ob["box"]
         color=(65,222,116) if ob["xy"] is not None else (0,165,255)
+        shown_posture=ob.get("display_posture",ob["posture"])
+        if shown_posture=="sitting":
+            color=(255,180,75)
         cv2.rectangle(img,point((x1,y1)),point((x2,y2)),color,2)
         if ob["foot"] is not None:
             cv2.circle(img,point(ob["foot"]),5,color,-1)
-        desc=f"ID {ob['track_id']}  {ob['confidence']:.2f}"
+        shown=shown_posture+(" (hold)" if ob.get("posture_display_source")=="held" else "")
+        desc=f"ID {ob['track_id']}  {shown} / {ob['motion']}"
+        if shown_posture=="unknown" and ob.get("posture_hint"):
+            desc+="  possibly sitting"
         if ob["xy"] is not None:
             desc+=f"  X {ob['xy'][0]:.2f} Y {ob['xy'][1]:.2f} m"
         else:
@@ -80,7 +87,7 @@ def render(cv2,frame,obs,geom,status,fid):
         cv2.rectangle(img,(x,y-th-5),(x+tw+6,y+4),(20,22,25),-1)
         cv2.putText(img,desc,(x+3,y),cv2.FONT_HERSHEY_SIMPLEX,.5,color,1,cv2.LINE_AA)
     cv2.rectangle(img,(0,0),(img.shape[1],31),(20,22,25),-1)
-    cv2.putText(img,f"{status} | frame {fid} | people {len(obs)} | calibration TEST",
+    cv2.putText(img,f"{status} | frame {fid} | people {len(obs)} | predicted {len(predicted)} | TEST",
                 (8,21),cv2.FONT_HERSHEY_SIMPLEX,.57,(235,235,235),1,cv2.LINE_AA)
     ok,encoded=cv2.imencode(".jpg",img,[cv2.IMWRITE_JPEG_QUALITY,78])
     if not ok:
@@ -99,6 +106,7 @@ def inference_loop(state,model_path,device,confidence,mode,max_fps):
         if actual_mode=="ankles" and task!="pose":
             raise ValueError("Ankles mode requires pose weights")
         last_id=-1; last_context=None; last_start=0.
+        activity=Activity()
         with closing(state.connect()) as db:
             while not state.stop.is_set():
                 state.stop.wait(max(0,1/max_fps-(time.monotonic()-last_start)))
@@ -114,6 +122,7 @@ def inference_loop(state,model_path,device,confidence,mode,max_fps):
                 if context!=last_context:
                     # Reset tracking on a different camera session/calibration.
                     model.predictor=None
+                    activity=Activity()
                     last_context=context
                 h,w=frame.shape[:2]
                 valid_geom=geom if geom and geom.size==[w,h] else None
@@ -128,7 +137,8 @@ def inference_loop(state,model_path,device,confidence,mode,max_fps):
                     keypoints=result.keypoints.data.cpu().numpy() if task=="pose" and result.keypoints is not None else None
                     for i,(bb,tid,score) in enumerate(zip(boxes.xyxy.cpu().numpy(),ids,boxes.conf.cpu().tolist())):
                         box=tuple(map(float,bb))
-                        ankles=keypoints[i,[15,16]].tolist() if keypoints is not None and keypoints.shape[1]>=17 and keypoints.shape[2]>=3 else None
+                        pose=keypoints[i].tolist() if keypoints is not None and i<len(keypoints) and keypoints.shape[1]>=17 and keypoints.shape[2]>=3 else None
+                        ankles=[pose[15],pose[16]] if pose is not None else None
                         foot=foot_point(box,actual_mode,ankles)
                         clipped=box[3]>=h-2 or box[0]<=1 or box[2]>=w-2
                         xy=None
@@ -142,9 +152,12 @@ def inference_loop(state,model_path,device,confidence,mode,max_fps):
                         elif valid_geom:
                             xy=valid_geom.project(*foot)
                             reason="outside ROI" if xy is None else ""
-                        obs.append(dict(box=box,track_id=tid,confidence=float(score),foot=foot,xy=xy,reason=reason))
-                jpeg=render(cv2,frame,obs,valid_geom,status,fid)
-                state.publish(db,raw,geom,obs,jpeg,status)
+                        obs.append(dict(box=box,track_id=tid,confidence=float(score),foot=foot,xy=xy,reason=reason,
+                            pose_label=posture_from_pose(pose),posture_hint=partial_pose_hint(pose),
+                            position_source={"ankles":"ankles","bottom":"bbox_bottom","center":"bbox_center"}[actual_mode]))
+                predicted=activity.update(obs,ts,valid_geom)
+                jpeg=render(cv2,frame,obs,valid_geom,status,fid,predicted)
+                state.publish(db,raw,geom,obs,jpeg,status,predicted=predicted)
     except Exception as exc:
         print("Inference failed:",type(exc).__name__,str(exc)[:200],flush=True)
         state.set_model_error()

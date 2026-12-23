@@ -10,6 +10,7 @@ import time
 import uuid
 
 from ai.geometry import Geometry
+from ai.activity import PREDICTION_MS, POSTURE_HOLD_MS
 from shared.http import now_ms
 
 STALE_MS = 2000
@@ -43,7 +44,8 @@ class State:
                 sample_id INTEGER PRIMARY KEY, camera_id TEXT NOT NULL, frame_id INTEGER NOT NULL,
                 timestamp_ms INTEGER NOT NULL, recorded_at_ms INTEGER NOT NULL,
                 track_id INTEGER NOT NULL, x_m REAL NOT NULL, y_m REAL NOT NULL,
-                calibration_id TEXT NOT NULL, source_epoch INTEGER NOT NULL);
+                calibration_id TEXT NOT NULL, source_epoch INTEGER NOT NULL,
+                posture TEXT NOT NULL, motion TEXT NOT NULL, position_source TEXT NOT NULL);
               CREATE TABLE calibrations (calibration_id TEXT PRIMARY KEY, document TEXT NOT NULL);
             """)
             if self.geom:
@@ -99,7 +101,7 @@ class State:
             if self.packet is not None:
                 state.update(self.packet[0])
             else:
-                state.update(status=self.status,frame_id=None,timestamp_ms=None,captured_at=None,records=[])
+                state.update(status=self.status,frame_id=None,timestamp_ms=None,captured_at=None,records=[],people=[],predicted_tracks=[])
             state["processed_frames"]=self.processed_frames
             state["recorded_rows"]=self.recorded_rows
             ts=state["timestamp_ms"]
@@ -109,9 +111,23 @@ class State:
                     state["status"]="stale"
                 else:
                     state["status"]=self.status
-                state["records"]=[]
+                state.update(records=[],people=[],predicted_tracks=[])
+            # A stalled inference loop must not display a prediction beyond its TTL,
+            # even while the last measured frame is still considered fresh.
+            state["predicted_tracks"]=[p for p in state.get("predicted_tracks",[])
+                if 0<=now_ms()-p["last_observed_at_ms"]<=PREDICTION_MS]
+            # Do not extend a held label if inference stalls on an old frame.
+            current=now_ms()
+            state["people"]=[
+                dict(p, display_posture="unknown", posture_display_source="unknown",
+                     posture_display_observed_at_ms=None)
+                if p.get("posture_display_source")=="held" and
+                   (p.get("posture_display_observed_at_ms") is None or
+                    not 0<=current-p["posture_display_observed_at_ms"]<=POSTURE_HOLD_MS)
+                else p for p in state.get("people",[])
+            ]
             if self.model_error:
-                state.update(status="model_error",records=[])
+                state.update(status="model_error",records=[],people=[],predicted_tracks=[])
             return state
     def set_model_error(self):
         with self.cv:
@@ -140,7 +156,7 @@ class State:
             self.status="starting"
             self.cv.notify_all()
             return g.document()
-    def publish(self, db, raw, geom, observations, jpeg, status):
+    def publish(self, db, raw, geom, observations, jpeg, status, predicted=()):
         fid,ts,epoch,frame=raw
         with self.cv:
             # Reject an inference that completed after source/calibration change.
@@ -151,22 +167,35 @@ class State:
             if status=="running" and geom:
                 with db:
                     for obs in observations:
-                        if obs["xy"] is None or obs["track_id"] is None:
+                        if obs["xy"] is None or obs["track_id"] is None or obs.get("position_source")=="prediction":
                             continue
                         x,y=obs["xy"]
                         record=dict(camera_id="usb01",frame_id=fid,timestamp_ms=ts,
                            recorded_at_ms=recorded,track_id=obs["track_id"],x_m=x,y_m=y,
-                           calibration_id=geom.id,source_epoch=epoch)
+                           calibration_id=geom.id,source_epoch=epoch,
+                           posture=obs.get("posture","unknown"),motion=obs.get("motion","unknown"),
+                           position_source=obs.get("position_source","unknown"))
                         cur=db.execute("""INSERT INTO coordinates
-                         (camera_id,frame_id,timestamp_ms,recorded_at_ms,track_id,x_m,y_m,calibration_id,source_epoch)
-                         VALUES (:camera_id,:frame_id,:timestamp_ms,:recorded_at_ms,:track_id,:x_m,:y_m,:calibration_id,:source_epoch)""",record)
+                         (camera_id,frame_id,timestamp_ms,recorded_at_ms,track_id,x_m,y_m,calibration_id,source_epoch,posture,motion,position_source)
+                         VALUES (:camera_id,:frame_id,:timestamp_ms,:recorded_at_ms,:track_id,:x_m,:y_m,:calibration_id,:source_epoch,:posture,:motion,:position_source)""",record)
                         rows.append(dict(sample_id=cur.lastrowid,captured_at=iso(ts),**record))
             self.processed_frames+=1
             self.recorded_rows+=len(rows)
             self.status=status
             h,w=frame.shape[:2]
+            people=[dict(track_id=o["track_id"],posture=o.get("posture","unknown"),
+                         display_posture=o.get("display_posture",o.get("posture","unknown")),
+                         posture_display_source=o.get("posture_display_source","unknown"),
+                         posture_display_observed_at_ms=o.get("posture_display_observed_at_ms"),
+                         motion=o.get("motion","unknown"),confidence=o.get("confidence"),
+                         posture_hint=o.get("posture_hint") if o.get("posture","unknown")=="unknown" else None,
+                         x_m=o["xy"][0] if o["xy"] is not None else None,
+                         y_m=o["xy"][1] if o["xy"] is not None else None,
+                         position_source=o.get("position_source","unknown") if o["xy"] is not None else None,
+                         reason=o.get("reason","")) for o in observations]
             self.packet=(dict(self.base(),status=status,frame_id=fid,timestamp_ms=ts,captured_at=iso(ts),
-                              image_size=[w,h],records=rows,detected_people=len(observations)),jpeg)
+                              image_size=[w,h],records=rows,people=people,
+                              predicted_tracks=list(predicted) if status=="running" else [],detected_people=len(observations)),jpeg)
             self.cv.notify_all()
             return True
     def view(self, after, wait):
