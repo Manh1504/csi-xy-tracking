@@ -1,0 +1,1 @@
+"""Local CSI inference service."""

@@ -21,11 +21,28 @@ async function call(path,opts={},gen=generation) {
     return body;
   } finally { clearTimeout(timer); if(controller===c)controller=null; }
 }
-function mapDraw(cal,records){
+const csiLabels={running:"Đang nhận dữ liệu",waiting_csi:"Đang chờ CSI",model_missing:"Thiếu model CSI",model_error:"Lỗi model CSI",source_unavailable:"Không có nguồn CSI",disabled:"Đã tắt",stale:"Dữ liệu CSI quá cũ"};
+const fusionLabels={merged:"Đã hợp nhất",frame_unconfirmed:"Chưa xác nhận chung hệ tọa độ",camera_unavailable:"Camera chưa có tọa độ",camera_ambiguous:"Không xác định được một người hợp lệ",csi_unavailable:"CSI không khả dụng",out_of_sync:"Lệch thời gian",out_of_bounds:"Ngoài vùng tọa độ"};
+const hasXY=p=>Number.isFinite(p?.x_m)&&Number.isFinite(p?.y_m);
+const hasDimensions=cal=>Number.isFinite(cal?.width_m)&&cal.width_m>0&&Number.isFinite(cal?.depth_m)&&cal.depth_m>0;
+const metric=(value,unit,digits)=>Number.isFinite(value)?(digits==null?value:value.toFixed(digits))+" "+unit:"—";
+function showResults(csi,fusion,empty="Chưa có dữ liệu"){
+  for(const [id,result,labels,ready] of [["csi",csi,csiLabels,"running"],["fusion",fusion,fusionLabels,"merged"]]){
+    const state=$(id+"-status"), p=result?.position;
+    state.textContent=labels[result?.status]??result?.status??empty;
+    state.className="pill"+(result?.status===ready?" live":result?.status?" warn":"");
+    $(id+"-x").textContent=hasXY(p)?metric(p.x_m,"m",3):"—";
+    $(id+"-y").textContent=hasXY(p)?metric(p.y_m,"m",3):"—";
+    $(id+"-time").textContent=hasXY(p)?metric(p.timestamp_ms,"ms"):"—";
+  }
+  $("fusion-delta").textContent=metric(fusion?.delta_ms,"ms");
+  $("fusion-distance").textContent=metric(fusion?.distance_m,"m",3);
+}
+function mapDraw(cal,records,csi,fusion){
   const canvas=$("map"), ctx=canvas.getContext("2d"), s=520, pad=53;
   const W=cal?.width_m, D=cal?.depth_m;
   ctx.clearRect(0,0,s,s); ctx.fillStyle="#fff";ctx.fillRect(0,0,s,s);
-  if(!W||!D){ctx.fillStyle="#65758a";ctx.font="16px system-ui";ctx.textAlign="center";ctx.fillText("Chưa có vùng tọa độ",s/2,s/2);return;}
+  if(!hasDimensions(cal)){ctx.fillStyle="#65758a";ctx.font="16px system-ui";ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillText("Chưa có vùng tọa độ calibration",s/2,s/2);return;}
   const scale=(s-2*pad)/Math.max(W,D), w=W*scale,h=D*scale,x=pad+(s-2*pad-w)/2,y=pad+(s-2*pad-h)/2;
   ctx.fillStyle="#f7fafc";ctx.fillRect(x,y,w,h);ctx.strokeStyle="#dce5ed";ctx.lineWidth=1;
   ctx.font="12px system-ui";ctx.fillStyle="#52687e";ctx.textAlign="center";ctx.textBaseline="top";
@@ -39,13 +56,23 @@ function mapDraw(cal,records){
   ctx.strokeStyle="#8aa2b5";ctx.strokeRect(x,y,w,h);
   ctx.fillStyle="#17765c";ctx.font="bold 13px system-ui";
   for(const [name,xx,yy] of [["A",x,y-22],["B",x+w,y-22],["C",x+w,y+h+26],["D",x,y+h+26]])ctx.fillText(name,xx,yy);
-  for(const r of records){
-    if(!Number.isFinite(r.x_m)||!Number.isFinite(r.y_m)||r.x_m<0||r.y_m<0||r.x_m>W||r.y_m>D)continue;
+  function marker(r,color,radius,label){
+    if(!hasXY(r)||r.x_m<0||r.y_m<0||r.x_m>W||r.y_m>D)return;
     const xx=x+r.x_m*scale,yy=y+r.y_m*scale;
-    ctx.fillStyle="#cdece0";ctx.beginPath();ctx.arc(xx,yy,12,0,Math.PI*2);ctx.fill();
-    ctx.fillStyle="#14785e";ctx.beginPath();ctx.arc(xx,yy,6,0,Math.PI*2);ctx.fill();
-    ctx.fillStyle="#183d34";ctx.font="bold 12px system-ui";ctx.fillText("ID "+r.track_id,Math.max(28,Math.min(s-28,xx)),Math.max(4,yy-28));
+    ctx.beginPath();ctx.arc(xx,yy,radius,0,Math.PI*2);
+    if(label){
+      ctx.fillStyle=color;ctx.fill();
+      ctx.fillStyle="#183d34";ctx.font="bold 12px system-ui";ctx.fillText(label,Math.max(28,Math.min(s-28,xx)),Math.max(4,yy-31));
+    }else{
+      ctx.strokeStyle=color;ctx.lineWidth=3;ctx.stroke();
+    }
   }
+  // Concentric rings keep all three sources visible at the same coordinates.
+  const colors=getComputedStyle(canvas);
+  marker(fusion,colors.getPropertyValue("--fusion-color").trim(),16);
+  marker(csi,colors.getPropertyValue("--csi-color").trim(),11);
+  const cameraColor=colors.getPropertyValue("--camera-color").trim();
+  for(const r of records)marker(r,cameraColor,6,"ID "+r.track_id);
 }
 function table(records,message="Không có người hợp lệ trong ROI"){
   const body=$("rows");body.replaceChildren();
@@ -54,15 +81,16 @@ function table(records,message="Không có người hợp lệ trong ROI"){
 }
 function update(s){
   const valid=s.status==="running", visual=["running","uncalibrated","calibration_mismatch"].includes(s.status);
-  const labels={running:"Đang nhận dữ liệu",uncalibrated:"Chưa calibration",calibration_mismatch:"Sai độ phân giải calibration",source_lost:"Mất camera",starting:"Đang khởi động",stale:"Frame quá cũ",model_error:"Lỗi model"};
+  const labels={running:"Đang nhận dữ liệu",uncalibrated:"Chưa calibration",calibration_mismatch:"Sai độ phân giải calibration",source_lost:"Mất camera",starting:"Đang khởi động",stale:"Frame quá cũ",model_error:"Lỗi model",camera_unavailable:"Camera không khả dụng"};
+  const records=valid&&Array.isArray(s.records)?s.records.filter(hasXY):[];
   status(labels[s.status]||s.status,valid?"live":"warn");
   $("camera").textContent=visual?"USB 01":"—";
-  $("count").textContent=valid?s.records.length:"—";
+  $("count").textContent=valid?records.length:"—";
   $("age").textContent=s.frame_age_ms==null?"—":s.frame_age_ms+" ms";
   $("frame").textContent="Frame "+(s.frame_id??"—");$("stamp").textContent=s.captured_at||"—";
-  $("calstate").textContent=s.calibration?"Calibration: test":"Chưa calibration";
-  const records=valid?s.records:[];
-  mapDraw(s.calibration,records);table(records,valid?undefined:"Chưa có tọa độ hợp lệ");
+  $("calstate").textContent=hasDimensions(s.calibration)?"Calibration: test":"Chưa calibration";
+  showResults(s.csi,s.fusion);
+  mapDraw(s.calibration,records,s.csi?.aligned?s.csi.position:null,s.fusion?.position);table(records,valid?undefined:"Chưa có tọa độ hợp lệ");
   if(!rawMode && !frozen){
     if(s.image_jpeg)showImage(s.image_jpeg);
     else if(!s.unchanged||!visual)clearImage(labels[s.status]||"Chờ frame");
@@ -71,7 +99,7 @@ function update(s){
     if(run!==s.run_id)times=[];
     times.push(performance.now());
   }
-  times=times.filter(t=>performance.now()-t<3000);
+  times=visual?times.filter(t=>performance.now()-t<3000):[];
   $("rate").textContent=times.length?String((times.length/3).toFixed(1)):"—";
   if(visual){last=s.frame_id;run=s.run_id;}else{last=-1;run="";}
 }
@@ -81,28 +109,40 @@ function stop(message="Đã ngắt"){
   $("mode").disabled=$("freeze").disabled=true;$("mode").textContent="Ảnh gốc";
   ["camera","count","age","rate","stamp"].forEach(x=>$(x).textContent="—");$("frame").textContent="Frame —";
   $("calstate").textContent="Chưa calibration";status(message);clearImage(message);mapDraw(null,[]);table([],"Chưa có dữ liệu");
+  showResults(null,null,message);
 }
 async function loop(gen){
   while(gen===generation){
     if(frozen){await sleep(100);continue;}
     try{
-      const s=await call("/view?after_frame_id="+(last??-1),{},gen);
+      const wasRaw=rawMode;
+      const s=await call("/combined?after_frame_id="+(last??-1),{},gen);
       if(gen!==generation||frozen)continue;
       // If AI restarted with the same frame id, force a fresh image next request.
-      if(run&&s.run_id!==run&&s.unchanged){last=-1;run="";continue;}
-      update(s);
+      const restarted=run&&s.run_id!==run&&s.unchanged;
+      update(restarted?{...s,unchanged:false}:s);
+      if(restarted){last=-1;run="";}
+      if(wasRaw&&!rawMode&&!s.image_jpeg)last=-1;
       if(rawMode && performance.now()-lastRaw>=140){
-        const raw=await call("/raw",{},gen); if(gen!==generation||frozen||!rawMode)continue;
-        showImage(raw.image_jpeg);lastRaw=performance.now();
+        try{
+          const raw=await call("/raw",{},gen); if(gen!==generation||frozen||!rawMode)continue;
+          showImage(raw.image_jpeg);
+        }catch(e){
+          if(gen!==generation||frozen||!rawMode)continue;
+          if(e.code===403)throw e;
+          clearImage("Ảnh gốc không khả dụng");
+        }
+        lastRaw=performance.now();
       }
-      // When no frame exists the AI returns immediately. Avoid busy polling.
       if(!s.image_jpeg&&!s.unchanged)await sleep(rawMode?150:300);
+      else if(s.unchanged&&!rawMode&&!restarted)await sleep(50);
       else if(rawMode)await sleep(25);
     }catch(e){
       if(gen!==generation)return;
       if(frozen)continue;
       if(e.code===403){stop("Chỉ truy cập qua localhost hoặc SSH tunnel");return;}
       status("Chờ kết nối lại","warn");clearImage("Không nhận được frame mới");mapDraw(null,[]);table([],"Mất kết nối");
+      showResults(null,null,"Mất kết nối");$("calstate").textContent="Chưa calibration";
       $("count").textContent=$("age").textContent=$("rate").textContent=$("camera").textContent="—";$("frame").textContent="Frame —";$("stamp").textContent="—";last=-1;run="";await sleep(500);
     }
   }
@@ -128,6 +168,7 @@ $("freeze").onclick=async()=>{
     picture.onerror=()=>resume("Không đọc được ảnh");
     picture.src="data:image/jpeg;base64,"+frozen.image_jpeg;
     status("Calibration: ảnh đã đóng băng","warn");mapDraw(null,[]);table([],"Đang calibration");$("count").textContent=$("age").textContent=$("rate").textContent="—";
+    showResults(null,null,"Đang calibration");
   }catch(e){if(gen===generation){frozen=null;$("freeze").disabled=false;status(e.message,"warn");loop(gen);}}
 };
 $("calCanvas").onclick=e=>{

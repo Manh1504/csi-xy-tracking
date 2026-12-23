@@ -1,0 +1,10 @@
+**
+!capture/
+!capture/csi_capture/
+!capture/csi_capture/*.py
+!tracking/
+!tracking/camera_positioning/
+!tracking/camera_positioning/csi/
+!tracking/camera_positioning/csi/*.py
+!tracking/camera_positioning/shared/
+!tracking/camera_positioning/shared/*.py

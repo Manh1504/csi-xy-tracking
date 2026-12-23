@@ -1,4 +1,4 @@
-# Camera Positioning V2 — USB trực tiếp, 2 services, local-only
+# Camera + CSI Positioning V2 (local-only)
 
 ## Quick start (Ubuntu/Linux)
 
@@ -12,13 +12,13 @@ Từ thư mục này:
 bash start.sh
 ```
 
-Script tự tạo cấu hình UID/GID, quyền video group, thư mục dữ liệu và một secret **nội bộ giữa backend và AI**; không cần nhập hoặc sao chép secret. Docker build và chạy cả hai service. Nếu trước đó có chương trình khác đang giữ USB camera, dừng chương trình đó có chủ đích trước. Mặc định chọn /dev/video0, 1920x1080, CPU, port 28766. Nếu phần cứng khác, tùy chọn `bash start.sh --video-device /dev/video1 --port 28766`. Kiểm tra node camera trước nếu có nhiều thiết bị.
+Script tự tạo cấu hình UID/GID, quyền video group, thư mục dữ liệu và secret nội bộ. Docker build và chạy ba service: `ai`, `csi`, `backend`. Nếu trước đó có chương trình khác đang giữ USB camera, dừng chương trình đó trước. Mặc định chọn /dev/video0, 1920x1080, CPU, port 28766. Nếu phần cứng khác, dùng `bash start.sh --video-device /dev/video1 --port 28766`.
 
 Mở **http://127.0.0.1:28766/tracking** trên host. Giao diện tự kết nối và hiển thị hình ảnh, không có nút login. API cũng không cần token từ localhost.
 
 ```bash
 python3 check.py
-sudo docker compose --env-file runtime/compose.env logs --tail 40 ai backend
+sudo docker compose --env-file runtime/compose.env logs --tail 40 ai csi backend
 sudo docker compose --env-file runtime/compose.env ps
 # Dừng khi không cần:
 sudo docker compose --env-file runtime/compose.env stop
@@ -50,12 +50,43 @@ USB /dev/videoN
         ↓
 AI :8001 (private, trong Docker network)
 Capture → YOLO + ByteTrack → Homography → SQLite
-        ↓ HTTP nội bộ
-Backend :28766 (host localhost)
+        ↓ HTTP nội bộ                        ESP32 × 2 → UDP :5005 → CSI :8002 (private)
+Backend :28766 (host localhost) ← HTTP nội bộ ───────────────────────────────┘
         ↓
 Tracking web + JSON API + calibration
 ```
 Backend không nạp YOLO/Torch/OpenCV và không mở USB. Đọc camera độc lập với suy luận, chỉ giữ frame mới nhất. /view trả JSON gồm ảnh JPEG và metadata/tọa độ cùng frame. Cơ chế long-poll chờ frame mới, phụ thuộc hiệu năng camera/CPU/GPU; không cam kết 30 FPS. Tự thử mở lại camera khi đọc thất bại. Nếu driver treo vô hạn, trạng thái stale; cần kiểm tra camera hoặc restart AI. Không phát hiện người hợp lệ thì records=[]; không giữ tọa độ cuối. Không lưu ảnh lịch sử.
+
+## Bật dự đoán CSI và hợp nhất
+
+Đặt model ONNX đã huấn luyện cho phòng tại `models/room.onnx` hoặc chọn file
+khác bằng `--csi-model`. Model nhận tensor float32 `[1,6,100,47]`, trả một cặp
+XY theo mét `[1,2]`, và khai báo `feature_version=lltf47-2board-amp-phase-detrended-v1`.
+Không dùng model LoFi smoke. Nếu thiếu model, video và XY camera vẫn chạy;
+dashboard báo thiếu model và không tạo tọa độ CSI thay thế.
+
+Hai ESP32 (ID 1 và 2, cùng AP) gửi vào địa chỉ IPv4 LAN của máy thu, cổng đã
+cấu hình trên board. Mặc định UDP chỉ bind loopback. Trên Linux, ví dụ:
+
+```bash
+bash start.sh --csi-bind-ip 192.168.1.20 --csi-port 5005 --csi-model room.onnx --shared-frame
+```
+
+Thay IP bằng địa chỉ LAN thực, giới hạn firewall UDP cho hai board và không
+chạy bộ thu `capture` trên cùng IP/cổng. Service CSI chỉ giữ dữ liệu ngắn hạn
+trong RAM; CLI `capture` vẫn dùng riêng cho việc ghi gói thô.
+
+Chỉ dùng `--shared-frame` sau khi xác nhận hai nguồn cùng gốc A, hướng trục
+X/Y, đơn vị mét và cùng người trong vùng theo dõi. Kiểm tra lại sau khi hiệu
+chuẩn camera. Nếu chưa xác nhận, dashboard vẫn hiển thị XY riêng nhưng không
+ghép hoặc đặt điểm CSI lên bản đồ camera. Backend chọn mẫu CSI gần nhất với
+timestamp của frame camera (tối đa 150 ms), yêu cầu đúng một người được phát
+hiện có XY hợp lệ trong ROI và cả hai điểm nằm trong vùng hiệu chuẩn. Mẫu hợp
+nhất là trung bình 50/50 của hai XY; khoảng cách hiển thị là sai lệch giữa hai
+điểm đầu vào, không phải sai số so với ground truth. Điểm CSI riêng là mẫu
+mới nhất; mẫu dùng để hợp nhất có thể khác. Mất một nguồn hoặc lệch giờ thì
+không xuất điểm hợp nhất. Timestamp CSI là cuối cửa sổ thu, không phải thời
+điểm phơi sáng hay thời điểm có kết quả mô hình.
 
 ## Calibration và kiểm chứng
 1. Treo camera cao và cố định, nhìn rõ mặt sàn và chân. Camera gần thẳng từ trên đầu có thể làm bbox đáy không phù hợp; phải đo sai số.
@@ -75,6 +106,7 @@ Base URL: http://127.0.0.1:28766. Không Authorization header. Native local ho�
 | GET | /latest | tọa độ realtime |
 | GET | /data?after_id=0&limit=1000 | lịch sử phiên AI, cursor |
 | GET | /view?after_frame_id=-1 | JPEG base64 + records cùng frame |
+| GET | /combined?after_frame_id=-1 | Dữ liệu cùng frame như /view, kèm `csi` và `fusion`, dashboard dùng endpoint này |
 | GET | /tracking.jpg | JPEG overlay + metadata trong headers |
 | GET | /raw.jpg | JPEG camera gốc |
 | GET | /raw | JSON ảnh gốc + kích thước và source_epoch |
@@ -127,9 +159,10 @@ Dùng Python venv riêng, cài dependency tương thích. Copy approved model v�
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cpu
 .\.venv\Scripts\python.exe -m pip install -r .\ai\requirements.txt
+.\.venv\Scripts\python.exe -m pip install onnxruntime
 .\.venv\Scripts\python.exe .\start_local.py --camera 0
 ```
-Mở http://127.0.0.1:28766/tracking. Ctrl+C dừng cả hai process. Nếu nhầm webcam, chọn --camera 1. Native mặc định bind localhost.
+Mở http://127.0.0.1:28766/tracking. Ctrl+C dừng các process. Nếu nhầm webcam, chọn `--camera 1`. Để nhận CSI từ board, thêm `--csi-bind-ip <IP-LAN> --csi-port 5005 --csi-model .\models\room.onnx` và chỉ thêm `--shared-frame` sau khi đã kiểm tra hệ tọa độ. Dùng `--no-csi` nếu chỉ xem camera hoặc cần để trống cổng UDP cho CLI `capture`.
 
 ### 3. Cải thiện định vị
 
@@ -139,12 +172,12 @@ Mặc định model detect yolo11n.pt và mode auto chọn đáy bbox, conf 0.45
 ### Kiểm thử source
 
 ```bash
-python3 -m unittest discover -s tests -v
-python3 -m compileall -q ai backend shared setup.py start_local.py check.py
+PYTHONPATH=../.. python3 -m pytest tests -q
+python3 -m compileall -q ai backend csi shared setup.py start_local.py check.py
 node --check backend/app.js
 bash -n start.sh
 ```
 
-23/23 tests mô phỏng đã qua, gồm kiểm thử HTTP giữa hai servers, no-login local, chống Host/Origin ngoài localhost, calibration, geometry, mất nguồn và ảnh/tọa độ cùng frame. Chưa xác nhận build Docker, giao diện trên trình duyệt thực, webcam/GPU hay sai số thực tế. Xem TEST_REPORT.md.
+Các test mô phỏng bao gồm HTTP giữa các service, ảnh/tọa độ cùng frame, đặc trưng CSI, mất nguồn và điều kiện ghép. Kết quả mô phỏng không thay thế cho việc chạy Compose với webcam, hai ESP32 và model đã huấn luyện cho phòng.
 
 Chỉ commit source và tài liệu. Không commit runtime/, results/, runtime_local/, results_local/, file model, calibration thực, .env, secret nội bộ, video hoặc dữ liệu cá nhân. Xác nhận giấy phép Ultralytics và model trước khi phân phối hoặc sử dụng thương mại.

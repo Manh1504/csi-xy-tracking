@@ -21,3 +21,7 @@ exports synchronized two-board CSI windows under `data/raw/`.
 For capture-only, offline processing, and signal diagnostics, see the
 [CSI capture guide](capture/README.md). For board configuration and verification,
 see the [ESP32 CSI firmware guide](firmware/esp32-csi-node/README.md).
+
+The optional [camera and CSI dashboard](tracking/camera_positioning/README.md)
+has a separate Compose stack and a native launcher. Do not run the dashboard's
+CSI service and the standalone capture CLI on the same UDP port.

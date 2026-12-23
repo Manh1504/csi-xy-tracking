@@ -1,5 +1,6 @@
 """Optional native start (Windows/Linux) using the caller's Python environment."""
 import argparse
+from ipaddress import IPv4Address
 import os
 from pathlib import Path
 import secrets
@@ -15,11 +16,18 @@ def main():
     p.add_argument("--model",type=Path,default=ROOT/"models/yolo11n.pt")
     p.add_argument("--port",type=int,default=28766)
     p.add_argument("--ai-port",type=int,default=18001)
+    p.add_argument("--csi-http-port",type=int,default=18002)
+    p.add_argument("--csi-port",type=int,default=5005)
+    p.add_argument("--csi-bind-ip",type=IPv4Address,default="127.0.0.1")
+    p.add_argument("--csi-model",type=Path,default=ROOT/"models/room.onnx")
+    p.add_argument("--shared-frame",action="store_true",help="Confirm the camera and CSI floor frames match")
+    p.add_argument("--no-csi",action="store_true",help="Keep the UDP port free for the standalone capture tool")
     a=p.parse_args()
     if not a.model.is_file():
         p.error("Copy existing approved model weights to models/, or set --model.")
-    if not (1<=a.port<=65535 and 1<=a.ai_port<=65535 and a.port!=a.ai_port):
-        p.error("Use two different valid ports")
+    tcp=(a.port,a.ai_port) if a.no_csi else (a.port,a.ai_port,a.csi_http_port)
+    if not all(1<=p<=65535 for p in (*tcp,a.csi_port)) or len(set(tcp))!=len(tcp):
+        p.error("Use valid ports and distinct TCP ports")
     if os.name=="nt" and not a.camera.isdigit():
         p.error("Windows camera index must be an integer")
     state=ROOT/"runtime_local"
@@ -35,12 +43,19 @@ def main():
              AI_URL=f"http://127.0.0.1:{a.ai_port}",BACKEND_BIND="127.0.0.1",BACKEND_PORT=str(a.port),
              CAMERA_DEVICE=a.camera,MODEL_PATH=str(a.model.resolve()),INFERENCE_DEVICE="cpu",
              CALIBRATION_FILE=str(state/"calibration.json"),RESULTS_DIR=str(ROOT/"results_local"),
-             PYTHONUNBUFFERED="1")
+              CSI_URL="" if a.no_csi else f"http://127.0.0.1:{a.csi_http_port}",
+              CSI_HTTP_PORT=str(a.csi_http_port),CSI_HTTP_BIND="127.0.0.1",
+              CSI_BIND=str(a.csi_bind_ip),CSI_PORT=str(a.csi_port),CSI_MODEL_PATH=str(a.csi_model.resolve()),
+              CSI_SHARED_FRAME=str(int(a.shared_frame)),
+              PYTHONPATH=os.pathsep.join(filter(None,(str(ROOT.parents[1]),os.getenv("PYTHONPATH")))),
+              PYTHONUNBUFFERED="1")
     children=[]
     try:
         children.append(subprocess.Popen([sys.executable,"-m","ai.service"],cwd=ROOT,env=env))
+        if not a.no_csi:
+            children.append(subprocess.Popen([sys.executable,"-m","csi.service"],cwd=ROOT,env=env))
         children.append(subprocess.Popen([sys.executable,"-m","backend.service"],cwd=ROOT,env=env))
-        print(f"Open http://127.0.0.1:{a.port}/tracking | no login; Ctrl+C stops both")
+        print(f"Open http://127.0.0.1:{a.port}/tracking | no login; Ctrl+C stops services")
         while all(c.poll() is None for c in children):
             time.sleep(.5)
         raise SystemExit("One service stopped; inspect output")

@@ -1,10 +1,12 @@
 """Localhost-only backend. No user login; AI transport auth is automatic."""
+import json
 import os
 import re
 from pathlib import Path
 from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
 from urllib.error import HTTPError, URLError
-from shared.http import Server, Handler, token_file
+from backend.fusion import combine
+from shared.http import Server, Handler, now_ms, token_file
 
 READ_PATHS={"/health","/latest","/data","/view","/tracking.jpg","/raw","/raw.jpg"}
 ROOT=Path(__file__).resolve().parent
@@ -13,8 +15,22 @@ class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):
         return None
 
-def handler_for(ai_url,ai_token):
+def handler_for(ai_url,ai_token,csi_url=None,shared_frame=False):
     opener=build_opener(ProxyHandler({}),NoRedirect())
+
+    def read_live(url, path, timeout, limit):
+        req=Request(url.rstrip("/")+path,headers={"Authorization":"Bearer "+ai_token})
+        with opener.open(req,timeout=timeout) as response:
+            data=response.read(limit+1)
+        if len(data)>limit:
+            raise ValueError("upstream response too large")
+        def invalid_constant(value):
+            raise ValueError(f"invalid JSON constant: {value}")
+        body=json.loads(data,parse_constant=invalid_constant)
+        if not isinstance(body,dict):
+            raise ValueError("upstream response must be an object")
+        return body
+
     class BackendHandler(Handler):
         def allowed(self):
             # Compose publishes only on host loopback. A local Host check also
@@ -57,6 +73,26 @@ def handler_for(ai_url,ai_token):
                     {"Content-Security-Policy":"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"})
             if path in ("/app.js","/style.css"):
                 return self.send_bytes(200,(ROOT/path[1:]).read_bytes(),"text/javascript; charset=utf-8" if path.endswith(".js") else "text/css; charset=utf-8")
+            if path=="/combined":
+                try:
+                    after=int(self.query().get("after_frame_id",["-1"])[0])
+                    if not -1<=after<=2**63-1:
+                        raise ValueError()
+                except ValueError:
+                    return self.json(400,{"error":"invalid_query"})
+                try:
+                    camera=read_live(ai_url,f"/view?after_frame_id={after}",2,12*1024*1024)
+                    if not isinstance(camera.get("status"),str):
+                        raise ValueError("missing camera status")
+                except (OSError,ValueError,RecursionError):
+                    camera={"status":"camera_unavailable","records":[],"image_jpeg":None}
+                csi={"status":"disabled"}
+                if csi_url:
+                    try:
+                        csi=read_live(csi_url,"/latest",.5,16384)
+                    except (OSError,ValueError,RecursionError):
+                        csi={"status":"source_unavailable"}
+                return self.json(200,combine(camera,csi,now_ms(),shared_frame))
             if path not in READ_PATHS:
                 return self.json(404,{"error":"not_found"})
             return self.proxy(path+("?" + self.route().query if self.route().query else ""))
@@ -66,7 +102,6 @@ def handler_for(ai_url,ai_token):
             if self.route().path!="/calibration":
                 return self.json(404,{"error":"not_found"})
             try:
-                import json
                 data=json.dumps(self.read_json(),allow_nan=False).encode()
             except (ValueError,TypeError):
                 return self.json(400,{"error":"invalid_json"})
@@ -80,7 +115,8 @@ def main():
     if bind!="127.0.0.1" and not (bind=="0.0.0.0" and Path("/.dockerenv").exists()):
         raise SystemExit("Backend must be local-only (Docker loopback port mapping or native localhost)")
     srv=Server((bind,int(os.getenv("BACKEND_PORT","28765"))),
-               handler_for(os.getenv("AI_URL","http://127.0.0.1:8001"),ai_token))
+               handler_for(os.getenv("AI_URL","http://127.0.0.1:8001"),ai_token,
+                           os.getenv("CSI_URL"),os.getenv("CSI_SHARED_FRAME")=="1"))
     print("Backend ready",flush=True)
     try:
         srv.serve_forever()
