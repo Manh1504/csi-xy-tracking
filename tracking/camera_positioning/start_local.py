@@ -17,6 +17,7 @@ def main():
     p.add_argument("--port",type=int,default=28766)
     p.add_argument("--ai-port",type=int,default=18001)
     p.add_argument("--csi-http-port",type=int,default=18002)
+    p.add_argument("--csi-store-port",type=int,default=18003)
     p.add_argument("--csi-port",type=int,default=5005)
     p.add_argument("--csi-bind-ip",type=IPv4Address,default="127.0.0.1")
     p.add_argument("--csi-model",type=Path,default=ROOT/"models/room.onnx")
@@ -25,7 +26,7 @@ def main():
     a=p.parse_args()
     if not a.model.is_file():
         p.error("Copy existing approved model weights to models/, or set --model.")
-    tcp=(a.port,a.ai_port) if a.no_csi else (a.port,a.ai_port,a.csi_http_port)
+    tcp=(a.port,a.ai_port) if a.no_csi else (a.port,a.ai_port,a.csi_http_port,a.csi_store_port)
     if not all(1<=p<=65535 for p in (*tcp,a.csi_port)) or len(set(tcp))!=len(tcp):
         p.error("Use valid ports and distinct TCP ports")
     if os.name=="nt" and not a.camera.isdigit():
@@ -45,17 +46,20 @@ def main():
              CALIBRATION_FILE=str(state/"calibration.json"),RESULTS_DIR=str(ROOT/"results_local"),
               CSI_URL="" if a.no_csi else f"http://127.0.0.1:{a.csi_http_port}",
               CSI_HTTP_PORT=str(a.csi_http_port),CSI_HTTP_BIND="127.0.0.1",
+              BACKEND_CSI_STORE_PORT=str(a.csi_store_port),CSI_STORE_URL=f"http://127.0.0.1:{a.csi_store_port}",
               CSI_BIND=str(a.csi_bind_ip),CSI_PORT=str(a.csi_port),CSI_MODEL_PATH=str(a.csi_model.resolve()),
               CSI_DB_PATH=os.getenv("CSI_DB_PATH",str(ROOT/"results_local/csi.sqlite3")),
               CSI_SHARED_FRAME=str(int(a.shared_frame)),
               PYTHONPATH=os.pathsep.join(filter(None,(str(ROOT.parents[1]),os.getenv("PYTHONPATH")))),
               PYTHONUNBUFFERED="1")
     children=[]
+    csi=None
     try:
         children.append(subprocess.Popen([sys.executable,"-m","ai.service"],cwd=ROOT,env=env))
-        if not a.no_csi:
-            children.append(subprocess.Popen([sys.executable,"-m","csi.service"],cwd=ROOT,env=env))
         children.append(subprocess.Popen([sys.executable,"-m","backend.service"],cwd=ROOT,env=env))
+        if not a.no_csi:
+            csi=subprocess.Popen([sys.executable,"-m","csi.service"],cwd=ROOT,env=env)
+            children.append(csi)
         print(f"Open http://127.0.0.1:{a.port}/tracking | no login; Ctrl+C stops services")
         while all(c.poll() is None for c in children):
             time.sleep(.5)
@@ -63,6 +67,10 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if csi is not None and csi.poll() is None and os.name!="nt":
+            csi.terminate()
+            try:csi.wait(timeout=4)
+            except subprocess.TimeoutExpired:csi.kill();csi.wait()
         for c in children:
             if c.poll() is None: c.terminate()
         for c in children:
