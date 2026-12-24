@@ -11,12 +11,13 @@ from pathlib import Path
 
 import numpy as np
 
-from capture.csi_capture.frame import FrameError, lltf47, parse
+from capture.csi_capture.frame import try_parse
 from capture.csi_capture.pipeline import BOARDS, RATE, STEPS, STRIDE, window_features
 from capture.csi_capture.receiver import Peers, PROBE_PAYLOAD
 from shared.http import BadRequest, Handler, Server, authorized, token_file
 
-from .recording import DEFAULT_DB_PATH, SessionController
+from .boards import usable_sample
+from .recording import RemoteStore, SessionController
 
 LOG = logging.getLogger(__name__)
 FEATURE_VERSION = "lltf47-2board-amp-phase-detrended-v1"
@@ -30,13 +31,7 @@ HISTORY_LIMIT = 5
 
 
 def decode_sample(payload):
-    try:
-        frame = parse(payload)
-        if frame.node_id in BOARDS and frame.from_associated_ap:
-            return lltf47(frame)
-    except FrameError:
-        pass
-    return None
+    return usable_sample(try_parse(payload))
 
 
 class Streams:
@@ -46,7 +41,9 @@ class Streams:
         self.rows = {board: deque(maxlen=512) for board in BOARDS}
 
     def ingest(self, payload, now):
-        sample = decode_sample(payload)
+        return self.ingest_sample(decode_sample(payload), now)
+
+    def ingest_sample(self, sample, now):
         if sample is None:
             return False
         rows = self.rows[sample.node_id]
@@ -144,6 +141,9 @@ class Inference:
     def ingest(self, payload, _peer, now, _received_at_ns):
         return self.streams.ingest(payload, now)
 
+    def ingest_sample(self, sample, now):
+        return self.streams.ingest_sample(sample, now)
+
     def reset(self):
         """Reset session history; callers must serialize this with UDP ingest and update."""
         with self.lock:
@@ -192,8 +192,10 @@ class Inference:
                 return
             if self.samples and timestamp_ms <= self.samples[-1][1]["timestamp_ms"]:
                 self.samples.clear()  # Wall clock stepped backward; do not mix time bases.
-            self.samples.append((end, {"timestamp_ms": timestamp_ms, "x_m": x, "y_m": y}))
+            sample = {"timestamp_ms": timestamp_ms, "x_m": x, "y_m": y}
+            self.samples.append((end, sample))
             self.status = "running"
+            return sample
 
     def _expire(self, now):
         if self.status != "running":
@@ -215,7 +217,10 @@ def handler_for(state, token):
         def do_GET(self):
             if not authorized(self, token):
                 return self.json(401, {"error": "unauthorized"})
-            if self.route().path != "/latest":
+            path = self.route().path
+            if path == "/boards":
+                return self.json(200, state.boards.snapshot())
+            if path != "/latest":
                 return self.json(404, {"error": "not_found"})
             payload = state.snapshot()
             recording = payload.get("recording")
@@ -271,12 +276,11 @@ def receive(sock, state, allowed, stop):
 def main():
     logging.basicConfig(level=logging.INFO)
     token = token_file(os.environ["AI_TOKEN_FILE"])
+    store = RemoteStore(os.environ["CSI_STORE_URL"], token)
     udp_address = (os.getenv("CSI_BIND", "0.0.0.0"), int(os.getenv("CSI_PORT", "5005")))
     http_address = (os.getenv("CSI_HTTP_BIND", "127.0.0.1"), int(os.getenv("CSI_HTTP_PORT", "8002")))
     allowed = set(os.getenv("CSI_ALLOWED_IPS", "").replace(",", " ").split())
-    state = SessionController(Inference(os.getenv("CSI_MODEL_PATH")),
-                              os.getenv("CSI_DB_PATH", DEFAULT_DB_PATH),
-                              lambda payload: decode_sample(payload) is not None)
+    state = SessionController(Inference(os.getenv("CSI_MODEL_PATH")), store)
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())

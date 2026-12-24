@@ -50,8 +50,9 @@ USB /dev/videoN
         ↓
 AI :8001 (private, trong Docker network)
 Capture → YOLO + ByteTrack → Homography → SQLite
-        ↓ HTTP nội bộ                        ESP32 × 2 → UDP :5005 → CSI :8002 (private)
-Backend :28766 (host localhost) ← HTTP nội bộ ───────────────────────────────┘
+        ↓ HTTP nội bộ                        ESP32 × 2 → UDP :5005 → CSI AI :8002 (private)
+Backend :28766 (host localhost) ← trạng thái/XY ───────────────────────────────────┤
+Backend :8003 (private) → SQLite ← các lô gói CSI và XY ────────────────────────────┘
         ↓
 Tracking web + JSON API + calibration
 ```
@@ -78,16 +79,33 @@ chạy bộ thu `capture` trên cùng IP/cổng.
 ### Ghi phiên CSI từ dashboard
 
 - Mới khởi động: CSI chưa ghi dữ liệu và chưa dự đoán XY. Camera vẫn hoạt động độc lập.
-- **Bắt đầu CSI**: mở phiên SQLite và ghi payload UDP gốc, timestamp theo đồng hồ máy thu, IP và cổng nguồn. Nếu có model, dự đoán bắt đầu từ dữ liệu của phiên mới. Không có model thì vẫn ghi gói thô.
+- **Bắt đầu CSI**: backend mở phiên SQLite. CSI AI nhận UDP trực tiếp từ board, dự đoán từ dữ liệu của phiên mới rồi gửi các lô gói gốc, I/Q và điểm XY mới về backend. Không có model thì vẫn ghi gói thô, không tạo điểm giả.
 - **Dừng CSI**: ghi nốt các gói đang chờ, đánh dấu thời điểm kết thúc, xóa kết quả CSI/hợp nhất trên dashboard và không ghi thêm gói. Đóng tab không tự dừng; bấm Dừng trước khi rời dashboard.
 
 Compose lưu tại `results/csi.sqlite3`; launcher native mặc định lưu tại
 `results_local/csi.sqlite3`. Bảng `sessions` chứa ID và thời gian bắt đầu/kết
-thúc; bảng `packets` chứa gói thô theo `session_id`. Bộ đếm lúc đang ghi bao
+thúc; bảng `packets` lưu gói thô, ID board, IP/cổng nguồn, `received_at_ns`
+(lúc CSI AI nhận UDP), `ingested_at_ns` (lúc backend nhận lô) và `subcarrier_iq`
+(BLOB cặp `imag,real` int8 theo thứ tự trên dây, NULL nếu không phân tích được).
+Bảng `predictions` lưu `timestamp_ms` (cuối cửa sổ CSI), `ingested_at_ns`, `x_m`,
+`y_m` theo cùng `session_id`. Dữ liệu phiên cũ được giữ; các cột mới của gói cũ
+có thể là NULL. Bộ đếm lúc đang ghi bao
 gồm gói đang chờ commit; khi Dừng thành công, các gói đã được commit. Không
 có cơ chế tự xóa dữ liệu, nên kiểm tra dung lượng khi thu dài. Service khởi động
 lại ở trạng thái dừng; mất điện có thể mất batch đang chờ và để phiên chưa có
 `ended_at_ms`.
+
+### Kiểm tra hai board
+
+```bash
+curl -fsS http://127.0.0.1:28766/api/csi/boards | python3 -m json.tool
+```
+
+`both_online: true` nghĩa là CSI AI đã nhận gói CSI hợp lệ từ cả board 1 và
+board 2 trong 2 giây gần nhất. Xem `packets`, `usable_packets` (gói LLTF hợp
+lệ từ AP đã kết nối), `last_seen_ms`, `last_usable_ms`, `age_ms`, `peer_ip` cho
+từng board. Bộ đếm tính từ lúc service CSI khởi động, chạy cả khi chưa bấm
+Bắt đầu và không đảm bảo model đã có đủ cửa sổ để dự đoán.
 
 Chỉ dùng `--shared-frame` sau khi xác nhận hai nguồn cùng gốc A, hướng trục
 X/Y, đơn vị mét và cùng người trong vùng theo dõi. Kiểm tra lại sau khi hiệu
@@ -120,6 +138,7 @@ Base URL: http://127.0.0.1:28766. Không Authorization header. Native local ho�
 | GET | /data?after_id=0&limit=1000 | lịch sử phiên AI, cursor |
 | GET | /view?after_frame_id=-1 | JPEG base64 + records cùng frame |
 | GET | /combined?after_frame_id=-1 | Dữ liệu cùng frame như /view, kèm `csi`, `fusion` và `recording` |
+| GET | /api/csi/boards | Tín hiệu gần nhất và bộ đếm theo board, độc lập với camera và phiên ghi |
 | POST | /recording | JSON `{"action":"start"}` hoặc `{"action":"stop"}`; trả trạng thái phiên ghi |
 | GET | /tracking.jpg | JPEG overlay + metadata trong headers |
 | GET | /raw.jpg | JPEG camera gốc |

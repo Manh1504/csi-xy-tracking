@@ -1,19 +1,52 @@
 """Localhost-only backend. No user login; AI transport auth is automatic."""
 import json
+import logging
 import os
 import re
+import sqlite3
+import threading
+from contextlib import ExitStack
 from pathlib import Path
 from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
 from urllib.error import HTTPError, URLError
+from backend.csi_store import Store
 from backend.fusion import combine
-from shared.http import Server, Handler, now_ms, token_file
+from shared.http import Server, Handler, authorized, now_ms, token_file
 
 READ_PATHS={"/health","/latest","/data","/view","/tracking.jpg","/raw","/raw.jpg"}
 ROOT=Path(__file__).resolve().parent
+LOG=logging.getLogger(__name__)
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):
         return None
+
+
+def store_handler(store, token):
+    routes={"/internal/csi/start": store.start, "/internal/csi/batch": store.batch}
+
+    class StoreHandler(Handler):
+        def do_POST(self):
+            if not authorized(self,token):
+                return self.json(401,{"error":"unauthorized"})
+            operation=routes.get(self.route().path)
+            if operation is None:
+                return self.json(404,{"error":"not_found"})
+            try:
+                size=int(self.headers.get("Content-Length","0"))
+                if not 0<size<=256*1024 or self.headers.get_content_type()!="application/json":
+                    raise ValueError("invalid body")
+                payload=self.rfile.read(size)
+                if len(payload)!=size:
+                    raise ValueError("incomplete body")
+                return self.json(200,operation(json.loads(payload)))
+            except (ValueError,OSError,RecursionError):
+                return self.json(400,{"error":"invalid_csi_batch"})
+            except sqlite3.Error:
+                LOG.exception("CSI SQLite write failed")
+                return self.json(503,{"error":"csi_storage_failed"})
+
+    return StoreHandler
 
 def handler_for(ai_url,ai_token,csi_url=None,shared_frame=False):
     opener=build_opener(ProxyHandler({}),NoRedirect())
@@ -81,6 +114,14 @@ def handler_for(ai_url,ai_token,csi_url=None,shared_frame=False):
                     {"Content-Security-Policy":"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"})
             if path in ("/app.js","/style.css"):
                 return self.send_bytes(200,(ROOT/path[1:]).read_bytes(),"text/javascript; charset=utf-8" if path.endswith(".js") else "text/css; charset=utf-8")
+            if path=="/api/csi/boards":
+                if not csi_url:
+                    return self.json(503,{"error":"csi_disabled","both_online":None,"boards":[]})
+                try:
+                    boards=read_live(csi_url,"/boards",.5,16384)
+                except (OSError,ValueError,RecursionError):
+                    return self.json(503,{"error":"csi_unavailable","both_online":None,"boards":[]})
+                return self.json(200,boards)
             if path=="/combined":
                 try:
                     after=int(self.query().get("after_frame_id",["-1"])[0])
@@ -140,16 +181,24 @@ def main():
     # 0.0.0.0 is used only inside the Docker container, never a native host.
     if bind!="127.0.0.1" and not (bind=="0.0.0.0" and Path("/.dockerenv").exists()):
         raise SystemExit("Backend must be local-only (Docker loopback port mapping or native localhost)")
-    srv=Server((bind,int(os.getenv("BACKEND_PORT","28765"))),
-               handler_for(os.getenv("AI_URL","http://127.0.0.1:8001"),ai_token,
-                           os.getenv("CSI_URL"),os.getenv("CSI_SHARED_FRAME")=="1"))
-    print("Backend ready",flush=True)
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        srv.server_close()
+    csi_url=os.getenv("CSI_URL")
+    with ExitStack() as stack:
+        srv=stack.enter_context(Server((bind,int(os.getenv("BACKEND_PORT","28765"))),
+                                handler_for(os.getenv("AI_URL","http://127.0.0.1:8001"),ai_token,
+                                            csi_url,os.getenv("CSI_SHARED_FRAME")=="1")))
+        if csi_url:
+            store=Store(os.getenv("CSI_DB_PATH","results/csi.sqlite3"))
+            internal=stack.enter_context(Server((bind,int(os.getenv("BACKEND_CSI_STORE_PORT","8003"))),
+                                                store_handler(store,ai_token)))
+            thread=threading.Thread(target=internal.serve_forever,kwargs={"poll_interval":.1},daemon=True)
+            thread.start()
+            stack.callback(thread.join)
+            stack.callback(internal.shutdown)
+        print("Backend ready",flush=True)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
 
 if __name__=="__main__":
     main()
