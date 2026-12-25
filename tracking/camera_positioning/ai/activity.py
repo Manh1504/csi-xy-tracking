@@ -2,6 +2,8 @@
 from collections import deque
 from dataclasses import dataclass, field
 import math
+from statistics import median
+from ai.height import HeightHistory
 
 KEYPOINT_CONFIDENCE = .55
 PREDICTION_MS = 600
@@ -80,6 +82,7 @@ def partial_pose_hint(points):
 @dataclass
 class Track:
     last_seen: int
+    height: HeightHistory = field(default_factory=HeightHistory)
     posture: str = "unknown"
     candidate: str = "unknown"
     candidate_since: int = 0
@@ -91,6 +94,15 @@ class Track:
     last_xy: tuple | None = None
     last_measurement: int | None = None
     velocity: tuple = (0.,0.)
+    prediction_blocked: bool = False
+
+def velocity(samples):
+    """Median of long-baseline slopes. Only the motion decision uses this filter."""
+    points = list(samples)
+    pairs = [(a,b) for a in points[:3] for b in points[-3:] if b[0]-a[0] >= 300]
+    return tuple(median((b[1][i]-a[1][i])*1000/(b[0]-a[0]) for a,b in pairs)
+                 for i in (0,1))
+
 
 class Activity:
     def __init__(self):
@@ -98,16 +110,22 @@ class Activity:
 
     def update(self, observations, ts, geom):
         """Mutates visible observations; returns only speculative display positions."""
-        seen=set()
+        visible_by_id={o["track_id"]:o for o in observations}
         for ob in observations:
             tid=ob["track_id"]
             ob.update(posture="unknown",motion="unknown",display_posture="unknown",
                       posture_display_source="unknown",posture_display_observed_at_ms=None)
             if tid is None:
                 continue
-            seen.add(tid)
             t=self.tracks.get(tid)
             if t is None or ts<t.last_seen or ts-t.last_seen>MEMORY_MS:
+                t=self.tracks[tid]=Track(ts)
+            # Do not transfer a pose or velocity across a long absence or a jump.
+            point = ob.get("xy")
+            gap = ts-t.last_measurement if t.last_measurement is not None else None
+            if (ts-t.last_seen > 700 or
+                (point is not None and t.last_xy is not None and gap is not None and
+                 0 <= gap <= 700 and math.dist(point,t.last_xy) > .40 + .003*gap)):
                 t=self.tracks[tid]=Track(ts)
             t.last_seen=ts
             label=ob.get("pose_label","unknown")
@@ -135,6 +153,7 @@ class Activity:
                   0<=ts-t.last_confirmed_posture_ms<=POSTURE_HOLD_MS):
                 ob.update(display_posture=t.last_confirmed_posture,posture_display_source="held",
                           posture_display_observed_at_ms=t.last_confirmed_posture_ms)
+            t.height.update(ob, ts)
             xy=ob.get("xy")
             if xy is not None and ob.get("position_source")=="ankles":
                 if t.last_measurement is not None and (ts<=t.last_measurement or ts-t.last_measurement>700):
@@ -144,9 +163,7 @@ class Activity:
                     t.samples.popleft()
                 # A displacement over multiple frames is more robust than frame-to-frame speed.
                 if len(t.samples)>=3 and ts-t.samples[0][0]>=500:
-                    old_ts,old_xy=t.samples[0]
-                    dt=(ts-old_ts)/1000
-                    vx=(xy[0]-old_xy[0])/dt;vy=(xy[1]-old_xy[1])/dt
+                    vx,vy=velocity(t.samples)
                     speed=math.hypot(vx,vy)
                     if speed>3.0:
                         # Suspected ID swap, mistracked feet or jump: discard motion evidence.
@@ -167,7 +184,10 @@ class Activity:
                             t.motion="walking" if ob["posture"]=="standing" else "moving"
                         elif t.motion!="stationary":
                             t.motion="unknown";t.velocity=(0.,0.)
+                if ob["posture"]=="sitting" and t.motion in ("walking","moving"):
+                    t.motion="unknown"; t.velocity=(0.,0.)
                 t.last_xy=xy;t.last_measurement=ts
+                t.prediction_blocked=False
                 ob["motion"]=t.motion
             elif ob.get("reason")!="ankles hidden":
                 # A known out-of-ROI point, clipped box or incompatible calibration is not occlusion.
@@ -176,10 +196,13 @@ class Activity:
         predicted=[]
         if geom is not None:
             for tid,t in list(self.tracks.items()):
-                visible=next((o for o in observations if o["track_id"]==tid),None)
+                visible=visible_by_id.get(tid)
                 if visible is not None and visible.get("reason")!="ankles hidden":
                     continue
-                if t.last_xy is None or t.last_measurement is None:
+                if visible and (visible.get("display_posture")=="sitting" or
+                                visible.get("posture_hint")=="possibly_sitting"):
+                    t.prediction_blocked=True
+                if t.prediction_blocked or t.last_xy is None or t.last_measurement is None:
                     continue
                 age=ts-t.last_measurement
                 if not 0<age<=PREDICTION_MS:
@@ -189,10 +212,15 @@ class Activity:
                     x+=t.velocity[0]*age/1000;y+=t.velocity[1]*age/1000
                 if not 0<=x<=geom.width or not 0<=y<=geom.depth:
                     continue
+                # A single ankle can constrain a short prediction but cannot
+                # refresh the clock, start a track or generate a measurement.
+                hint=visible.get("ankle_hint") if visible else None
+                if hint is not None and math.dist(hint,(x,y))<=.30:
+                    x=.7*x+.3*hint[0]; y=.7*y+.3*hint[1]
                 predicted.append(dict(track_id=tid,x_m=float(x),y_m=float(y),
                     posture="unknown",motion="unknown",position_source="prediction",
                     age_ms=age,last_observed_at_ms=t.last_measurement,
-                    reason="ankles_hidden" if tid in seen else "not_detected"))
+                    reason="ankles_hidden" if tid in visible_by_id else "not_detected"))
         for tid,t in list(self.tracks.items()):
             if ts-t.last_seen>MEMORY_MS or ts<t.last_seen:
                 del self.tracks[tid]

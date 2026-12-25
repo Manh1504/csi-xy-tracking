@@ -1,5 +1,6 @@
 """One source, latest-frame snapshots, and durable per-run coordinate history."""
 import base64
+from ai.storage import Recorder, INSERT
 from contextlib import closing
 from datetime import datetime, timezone
 import json
@@ -38,6 +39,9 @@ class State:
         self.model_error = False
         self.processed_frames = 0
         self.recorded_rows = 0
+        self.issued = 0
+        self.recorder = None
+        self.timings = {}
         with closing(self.connect()) as db:
             db.executescript("""PRAGMA journal_mode=WAL;
               CREATE TABLE coordinates (
@@ -51,6 +55,25 @@ class State:
             if self.geom:
                 self._save_calib_db(db,self.geom)
             db.commit()
+    def start_recorder(self):
+        with self.cv:
+            if self.recorder is not None:
+                raise RuntimeError("Recorder already running")
+            self.recorder = Recorder(self)
+            self.recorder.thread.start()
+
+    def diagnostics(self):
+        with self.cv:
+            w = self.recorder
+            return dict(self.timings, raw_frame_id=self.frame_id,
+                        raw_age_ms=max(0, now_ms()-self.raw[1]) if self.raw else None,
+                        pending_rows=self.issued-self.recorded_rows,
+                        pending_frames=len(w.frames) if w else 0,
+                        oldest_pending_ms=round((time.monotonic()-w.frames[0][0])*1000) if w and w.frames else 0,
+                        storage_error=w.error if w else None, write_ms=w.last_ms if w else None,
+                        max_write_ms=w.max_ms if w else None, slow_batches=w.slow if w else 0,
+                        queue_waits=w.waits if w else 0, version="camera-v4")
+
     def connect(self):
         db=sqlite3.connect(self.path,timeout=5)
         db.row_factory=sqlite3.Row
@@ -128,6 +151,8 @@ class State:
             ]
             if self.model_error:
                 state.update(status="model_error",records=[],people=[],predicted_tracks=[])
+            if self.recorder and self.recorder.error:
+                state.update(status="storage_error", records=[], people=[], predicted_tracks=[])
             return state
     def set_model_error(self):
         with self.cv:
@@ -159,28 +184,33 @@ class State:
     def publish(self, db, raw, geom, observations, jpeg, status, predicted=()):
         fid,ts,epoch,frame=raw
         with self.cv:
+            if self.recorder and not self.recorder.room():
+                return False
             # Reject an inference that completed after source/calibration change.
             if self.raw is None or self.epoch!=epoch or self.geom is not geom or now_ms()-ts>STALE_MS:
                 return False
             rows=[]
             recorded=now_ms()
             if status=="running" and geom:
-                with db:
-                    for obs in observations:
-                        if obs["xy"] is None or obs["track_id"] is None or obs.get("position_source")=="prediction":
-                            continue
-                        x,y=obs["xy"]
-                        record=dict(camera_id="usb01",frame_id=fid,timestamp_ms=ts,
-                           recorded_at_ms=recorded,track_id=obs["track_id"],x_m=x,y_m=y,
-                           calibration_id=geom.id,source_epoch=epoch,
-                           posture=obs.get("posture","unknown"),motion=obs.get("motion","unknown"),
-                           position_source=obs.get("position_source","unknown"))
-                        cur=db.execute("""INSERT INTO coordinates
-                         (camera_id,frame_id,timestamp_ms,recorded_at_ms,track_id,x_m,y_m,calibration_id,source_epoch,posture,motion,position_source)
-                         VALUES (:camera_id,:frame_id,:timestamp_ms,:recorded_at_ms,:track_id,:x_m,:y_m,:calibration_id,:source_epoch,:posture,:motion,:position_source)""",record)
-                        rows.append(dict(sample_id=cur.lastrowid,captured_at=iso(ts),**record))
+                for obs in observations:
+                    if obs["xy"] is None or obs["track_id"] is None or obs.get("position_source")=="prediction":
+                        continue
+                    x,y=obs["xy"]
+                    record=dict(camera_id="usb01",frame_id=fid,timestamp_ms=ts,
+                       recorded_at_ms=recorded,track_id=obs["track_id"],x_m=x,y_m=y,
+                       calibration_id=geom.id,source_epoch=epoch,
+                       posture=obs.get("posture","unknown"),motion=obs.get("motion","unknown"),
+                       position_source=obs.get("position_source","unknown"))
+                    rows.append(dict(sample_id=self.issued+len(rows)+1,captured_at=iso(ts),**record))
+            if rows:
+                if self.recorder:
+                    self.recorder.frames.append((time.monotonic(), [r.copy() for r in rows]))
+                else:
+                    with db:
+                        db.executemany(INSERT, rows)
+                    self.recorded_rows+=len(rows)
+                self.issued+=len(rows)
             self.processed_frames+=1
-            self.recorded_rows+=len(rows)
             self.status=status
             h,w=frame.shape[:2]
             people=[dict(track_id=o["track_id"],posture=o.get("posture","unknown"),
@@ -208,7 +238,7 @@ class State:
             if snap["frame_id"]==after:
                 return dict(snap,image_jpeg=None,unchanged=True)
             jpeg=self.packet[1]
-            return dict(snap,image_jpeg=base64.b64encode(jpeg).decode("ascii"))
+        return dict(snap,image_jpeg=base64.b64encode(jpeg).decode("ascii"))
     def image(self):
         with self.cv:
             snap=self.snapshot()

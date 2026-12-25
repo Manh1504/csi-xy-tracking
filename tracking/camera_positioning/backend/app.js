@@ -57,8 +57,177 @@ function renderRecording(){
   $("record-start").disabled=!!recordingAction||active!==false;
   $("record-stop").disabled=!!recordingAction||active!==true;
 }
+// Browser-only presentation. Synthetic points never enter tracking or the API.
+const demo = new URLSearchParams(location.search).get("demo")==="1";
+const tracks = new Map();
+let contextKey="", expiry;
+function motionPoint(last,t,x,y){
+  if(!last)return {t,x,y,rawX:x,rawY:y};
+  const alpha=1-Math.exp(-(t-last.t)/55);
+  return {t,x:last.x+(x-last.x)*alpha,y:last.y+(y-last.y)*alpha,rawX:x,rawY:y};
+}
+
+let motionFrame;
+function animateMotion(){
+  if(!demo || !scene.ghosts)return;
+  const now=performance.now();
+  let more=false;
+  const lerp=(x,y,a)=>x+(y-x)*a;
+  const draw=scene.records.map(r=>{
+    const h=tracks.get(r.track_id), b=h?.at(-1), a=h?.at(-2);
+    if(!b)return r;
+    const u=a?Math.min(1,(now-b.arrived)/Math.min(120,b.t-a.t)):1;
+    if(u<1)more=true;
+    return {...r,x_m:a?lerp(a.x,b.x,u):b.x,y_m:a?lerp(a.y,b.y,u):b.y};
+  });
+  mapDraw(scene.calibration,draw,null,null,scene.ghosts);
+  if(more && typeof requestAnimationFrame==="function")motionFrame=requestAnimationFrame(animateMotion);
+}
+// Synthetic delay in ms, only for the labeled demo layer.
+// The slope stays below 1 so sample time never runs backwards.
+function demoDelayMs(t,id){
+  const phase=Number(id)*1.37;
+  return 450 + 100*Math.sin(t/610+phase) + 50*Math.sin(t/233-phase);
+}
+// Presentation only. Never store an extrapolation in the camera history.
+const demoMemory=new Map(), maxForecastMs=3000;
+let demoBadge, watchdog;
+function demoScatter(id,t,x,y,cal,forecast=false){
+  const f=t/370+Number(id)*2.4;
+  const dx=.52*Math.sin(f)+.23*Math.cos(2.1*f)+.10*Math.sin(4.1*f);
+  const dy=.49*Math.cos(.83*f)+.25*Math.sin(2.6*f)+.12*Math.cos(3.5*f);
+  return {track_id:id,forecast,
+    x_m:Math.min(cal.width_m,Math.max(0,x+dx)),
+    y_m:Math.min(cal.depth_m,Math.max(0,y+dy))};
+}
+function demoForecast(id,h,t,cal){
+  const last=h.at(-1), age=t-last.t;
+  if(!hasDimensions(cal)||!Number.isFinite(age)||age<=0||age>maxForecastMs||h.length<3)return null;
+  const start=h.find(p=>last.t-p.t<=500),dt=last.t-start.t;
+  if(dt<150)return null;
+  const target=t-demoDelayMs(t,id);
+  const i=h.findIndex(p=>p.t>=target);
+  if(i>=0){
+    if(target<h[0].t)return null;
+    const a=h[Math.max(0,i-1)], b=h[i],u=a===b?0:(target-a.t)/(b.t-a.t);
+    return demoScatter(id,t,a.x+(b.x-a.x)*u,a.y+(b.y-a.y)*u,cal,true);
+  }
+  const dx=last.x-start.x,dy=last.y-start.y;
+  const scale=620*(1-Math.exp(-(target-last.t)/620))/Math.max(dt,Math.hypot(dx,dy)*600);
+  const x=last.x+dx*scale,y=last.y+dy*scale;
+  if(x<0||x>cal.width_m||y<0||y>cal.depth_m)return null;
+  return demoScatter(id,t,x,y,cal,true);
+}
+function missingDemo(t,cal,ids,s){
+  const result=[];
+  for(const [id,h] of demoMemory){
+    if(ids.has(id))continue;
+    const p=s?.people?.find(o=>o.track_id===id);
+    const age=t-h.at(-1).t;
+    if(!Number.isFinite(age)||age<0||age>maxForecastMs||
+       s?.records?.some(o=>o.track_id===id)||
+       (p && (p.reason!=="ankles hidden"||p.motion==="stationary"||p.posture==="sitting"||
+              p.display_posture==="sitting"||p.posture_hint==="possibly_sitting"))||
+       (!p && ids.size)){
+      demoMemory.delete(id);continue;
+    }
+    const forecast=demoForecast(id,h,t,cal);
+    if(forecast)result.push(forecast);
+  }
+  return result;
+}
+// No new frame: use a monotonic clock, never extend the deadline on retries.
+function forecastDuringGap(){
+  if(!demo || !scene.clock || !demoMemory.size)return false;
+  const {t,at}=scene.clock,elapsed=performance.now()-at;
+  scene.records=[];tracks.clear();
+  scene.ghosts=missingDemo(t+elapsed,scene.calibration,new Set(),null);
+  clearImage("Chờ khung hình mới");table([],"Chưa có tọa độ camera");
+  $("count").textContent=$("age").textContent=$("rate").textContent="—";
+  status("Gián đoạn camera","warn");
+  renderMap();
+  if(demoMemory.size && elapsed<maxForecastMs)watchdog=setTimeout(forecastDuringGap,60);
+  return true;
+}
+function projectDemo(s,records){
+  const key=JSON.stringify([s.run_id,s.source_epoch,s.calibration_id]);
+  if(key!==contextKey){tracks.clear();demoMemory.clear();contextKey=key;}
+  const t=s.timestamp_ms, cal=s.calibration;
+  const visible=records.filter(r=>r.track_id!=null && r.posture!=="sitting" &&
+    ["walking","moving"].includes(r.motion) && r.position_source==="ankles" &&
+    hasDimensions(cal) && Number.isFinite(t) && r.x_m>=0 && r.y_m>=0 &&
+    r.x_m<=cal.width_m && r.y_m<=cal.depth_m &&
+    !s.people?.some(p=>p.track_id===r.track_id &&
+      (p.display_posture==="sitting" || p.posture_hint==="possibly_sitting")));
+  const ids=new Set(visible.map(r=>r.track_id));
+  for(const [id,h] of tracks){
+    if(ids.has(id))continue;
+    const person=s.people?.find(p=>p.track_id===id);
+    const gap=t-h.at(-1).t;
+    // Retain only the trail history, never a live point, during short occlusions.
+    if(!person || person.reason!=="ankles hidden" || person.display_posture==="sitting" ||
+       person.posture_hint==="possibly_sitting" || person.motion==="stationary" ||
+       !Number.isFinite(gap) || gap<0 || gap>300 || s.status!=="running")tracks.delete(id);
+  }
+  if(s.status!=="running")demoMemory.clear();
+  const ghosts=missingDemo(t,cal,ids,s);
+  for(const r of visible){
+    const id=r.track_id;
+    let history=tracks.get(id)||[];
+    const last=history.at(-1);
+    if(last && (t<last.t || t-last.t>300 || Math.hypot(r.x_m-last.rawX,r.y_m-last.rawY)>.25+.003*(t-last.t)))
+      history=[];
+    if(history.at(-1)?.t!==t)history.push({...motionPoint(history.at(-1),t,r.x_m,r.y_m),arrived:performance.now()});
+    while(history.length && t-history[0].t>2000)history.shift();
+    tracks.set(id,history);
+    demoMemory.set(id,history);
+    const target=t-demoDelayMs(t,id), i=history.findIndex(p=>p.t>=target);
+    if(i<0 || history[0].t>target)continue;
+    const a=history[Math.max(0,i-1)], b=history[i];
+    const u=a===b?0:(target-a.t)/(b.t-a.t);
+    const past={x:a.x+(b.x-a.x)*u,y:a.y+(b.y-a.y)*u};
+    ghosts.push(demoScatter(id,t,past.x,past.y,cal));
+  }
+  return {visible,ghosts};
+}
+if(demo){
+  document.title="Demo · Người di chuyển";
+  document.querySelector("h1").textContent="Theo dõi người di chuyển";
+  document.querySelector("header p").textContent="Camera trực tiếp · Bản trình diễn";
+  document.querySelector(".metrics div:nth-child(2) small").textContent="Phát hiện / Có XY / Di chuyển";
+  for(const css of [".recording-controls",".position-results",".actions",".legend-fusion"])
+    document.querySelector(css).hidden=true;
+  document.querySelector(".legend-camera").textContent="Camera";
+  document.querySelector(".legend-csi").textContent="CSI";
+  document.querySelector(".table-wrap caption").textContent="Tọa độ gốc · người di chuyển";
+  document.querySelector(".panel:nth-child(2) h2").textContent="Bản đồ di chuyển";
+  const legend=document.querySelector(".map-legend");
+  const badge=document.createElement("span");
+  demoBadge=badge;
+  badge.className="simulation-badge";
+  badge.textContent="DEMO";
+  badge.title="Vòng xanh dương được tạo từ tọa độ camera, không phải dữ liệu ESP32.";
+  const key=document.createElement("div");
+  key.className="demo-map-key";
+  key.append(legend,badge);
+  $("map").before(key);
+  document.querySelector(".legend-csi").title="Tạo từ vị trí camera, trễ mô phỏng 300–600 ms, không phải dữ liệu ESP32.";
+  document.body.classList.add("demo");
+  $("calstate").hidden=true;
+}
+
 function renderMap(){
-  mapDraw(scene.calibration,scene.records,tracking.csi?.aligned?tracking.csi.position:null,tracking.fusion?.position);
+  if(demo){
+    if(!scene.ghosts){tracks.clear();demoMemory.clear();clearTimeout(watchdog);}
+    demoBadge.textContent="DEMO";
+    if(typeof cancelAnimationFrame==="function")cancelAnimationFrame(motionFrame);
+    if(scene.ghosts)animateMotion();
+    else mapDraw(scene.calibration,[],null,null,[]);
+    return;
+  }
+  const standing = scene.records.filter(r => r.posture === "standing");
+  const fusion = standing.length === 1 && scene.records.length === 1 ? tracking.fusion?.position : null;
+  mapDraw(scene.calibration, standing, tracking.csi?.aligned ? tracking.csi.position : null, fusion);
 }
 function setTracking(csi,fusion,message){
   tracking={csi,fusion};
@@ -91,7 +260,7 @@ async function changeRecording(action){
 }
 $("record-start").onclick=()=>changeRecording("start");
 $("record-stop").onclick=()=>changeRecording("stop");
-function mapDraw(cal,records,csi,fusion){
+function mapDraw(cal,records,csi,fusion,ghosts=null){
   const canvas=$("map"), ctx=canvas.getContext("2d"), s=520, pad=53;
   const W=cal?.width_m, D=cal?.depth_m;
   ctx.clearRect(0,0,s,s); ctx.fillStyle="#fff";ctx.fillRect(0,0,s,s);
@@ -122,6 +291,29 @@ function mapDraw(cal,records,csi,fusion){
   }
   // Concentric rings keep all three sources visible at the same coordinates.
   const colors=getComputedStyle(canvas);
+  if(ghosts){
+    ctx.textAlign="center";ctx.textBaseline="top";
+    for(const r of records){
+      const h=tracks.get(r.track_id);
+      if(!h)continue;
+      ctx.lineWidth=3;ctx.lineCap="round";
+      for(let i=1;i<h.length;i++){
+        const a=h[i-1], b=h[i], end=i===h.length-1;
+        ctx.strokeStyle="rgba(13,123,98,"+(.8*(1-(h.at(-1).t-a.t)/2000))+")";
+        ctx.beginPath();ctx.moveTo(x+a.x*scale,y+a.y*scale);
+        ctx.lineTo(x+(end?r.x_m:b.x)*scale,y+(end?r.y_m:b.y)*scale);ctx.stroke();
+      }
+    }
+    for(const g of ghosts){
+      ctx.setLineDash(g.forecast?[5,4]:[]);
+      marker(g,colors.getPropertyValue("--csi-color").trim(),11);
+    }
+    ctx.setLineDash([]);
+    if(!records.length && !ghosts.length){
+      ctx.fillStyle="#52687e";ctx.font="14px system-ui";
+      ctx.fillText("Chờ người di chuyển có tọa độ",s/2,s/2);
+    }
+  }
   marker(fusion,colors.getPropertyValue("--fusion-color").trim(),16);
   marker(csi,colors.getPropertyValue("--csi-color").trim(),11);
   const cameraColor=colors.getPropertyValue("--camera-color").trim();
@@ -136,13 +328,30 @@ function updateCamera(s){
   const valid=s.status==="running", visual=["running","uncalibrated","calibration_mismatch"].includes(s.status);
   const labels={running:"Đang nhận dữ liệu",uncalibrated:"Chưa calibration",calibration_mismatch:"Sai độ phân giải calibration",source_lost:"Mất camera",starting:"Đang khởi động",stale:"Frame quá cũ",model_error:"Lỗi model",camera_unavailable:"Camera không khả dụng"};
   const records=valid&&Array.isArray(s.records)?s.records.filter(hasXY):[];
+  const view=demo ? projectDemo(s,records) : null;
   status(labels[s.status]||s.status,valid?"live":"warn");
   $("camera").textContent=visual?"USB 01":"—";
-  $("count").textContent=valid?records.length:"—";
+  $("count").textContent=visual?[s.detected_people ?? s.people?.length ?? "—", valid ? records.length : "—", valid ? (demo ? view.visible.length : records.filter(r=>r.posture==="standing").length) : "—"].join(" / "):"—";
   $("age").textContent=s.frame_age_ms==null?"—":s.frame_age_ms+" ms";
   $("frame").textContent="Frame "+(s.frame_id??"—");$("stamp").textContent=s.captured_at||"—";
   $("calstate").textContent=hasDimensions(s.calibration)?"Calibration: test":"Chưa calibration";
-  scene={calibration:s.calibration,records};table(records,valid?undefined:"Chưa có tọa độ hợp lệ");
+  if(demo){
+    clearTimeout(watchdog);
+    scene={calibration:s.calibration, records:view.visible, ghosts:view.ghosts,
+           clock:{t:s.timestamp_ms,epoch:s.source_epoch,at:performance.now()}};
+    if(demoMemory.size)watchdog=setTimeout(forecastDuringGap,330);
+    table(view.visible,"Chưa có người di chuyển có tọa độ");
+    if(!s.unchanged){
+      clearTimeout(expiry);
+      expiry=setTimeout(()=>{
+        tracks.clear(); scene={calibration:s.calibration,records:[]};
+        renderMap();table([],"Chờ khung hình mới");$("count").textContent="—";
+        status("Chờ khung hình mới","warn");clearImage("Chờ khung hình mới");
+      },demoMemory.size ? maxForecastMs+100 : 1800);
+    }
+  }else{
+    scene={calibration:s.calibration,records};table(records,valid?undefined:"Chưa có tọa độ hợp lệ");
+  }
   if(!rawMode && !frozen){
     if(s.image_jpeg)showImage(s.image_jpeg);
     else if(!s.unchanged||!visual)clearImage(labels[s.status]||"Chờ frame");
@@ -156,6 +365,7 @@ function updateCamera(s){
   if(visual){last=s.frame_id;run=s.run_id;}else{last=-1;run="";}
 }
 function disconnectViewer(message="Đã ngắt"){
+  clearTimeout(expiry);
   generation++;requests.viewer?.abort();requests.calibration?.abort();last=-1;run="";rawMode=false;times=[];
   calibrating=false;frozen=null;points=[];$("calbox").hidden=true;$("calCanvas").hidden=true;
   $("mode").disabled=$("freeze").disabled=true;$("mode").textContent="Ảnh gốc";
@@ -170,7 +380,7 @@ async function loop(gen){
     const useTracking=()=>!recordingAction&&version===recordingVersion;
     try{
       const wasRaw=rawMode;
-      const s=await call("/combined?after_frame_id="+(last??-1));
+      const s=await call((demo?"/view":"/combined")+"?after_frame_id="+(last??-1));
       if(gen!==generation)return;
       if(useTracking()){
         recording=s.recording??null;recordingUnavailable="Ghi CSI không khả dụng";
@@ -184,6 +394,15 @@ async function loop(gen){
       }
       // If AI restarted with the same frame id, force a fresh image next request.
       const restarted=run&&s.run_id!==run&&s.unchanged;
+      if(demo && s.unchanged && !restarted && s.status==="running" && s.timestamp_ms===scene.clock?.t && s.run_id===run){
+        await sleep(50);continue;
+      }
+      if(demo && ["stale","source_lost","camera_unavailable"].includes(s.status) &&
+          (!s.run_id||s.run_id===run) && (!s.calibration_id||s.calibration_id===scene.calibration?.calibration_id) &&
+          (s.source_epoch==null||s.source_epoch===scene.clock?.epoch)){
+        clearTimeout(watchdog);
+        if(forecastDuringGap()){await sleep(100);continue;}
+      }
       updateCamera(restarted?{...s,unchanged:false}:s);
       renderMap();
       if(restarted){last=-1;run="";}
@@ -207,6 +426,10 @@ async function loop(gen){
       if(e.code===403){disconnectViewer("Chỉ truy cập qua localhost hoặc SSH tunnel");return;}
       if(useTracking()){
         recording=null;recordingUnavailable="Mất kết nối";renderRecording();setTracking(null,null,"Mất kết nối");
+      }
+      if(demo && demoMemory.size){
+        clearTimeout(watchdog);
+        if(forecastDuringGap()){await sleep(300);continue;}
       }
       if(!calibrating){
         status("Chờ kết nối lại","warn");clearImage("Không nhận được frame mới");scene={records:[]};table([],"Mất kết nối");

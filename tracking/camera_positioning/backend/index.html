@@ -3,9 +3,10 @@
 <body><main>
 <header><div><h1>Camera &amp; CSI Positioning</h1><p>USB camera · CSI · Tọa độ mặt sàn</p></div><span id="status" role="status" class="pill">Đang kết nối…</span></header>
 
-<div class="metrics"><div><small>Camera</small><b id="camera">—</b></div><div><small>Người trong ROI</small><b id="count">—</b></div><div><small>Frame age</small><b id="age">—</b></div><div><small>Frame mới / giây</small><b id="rate">—</b></div></div>
+<div class="metrics"><div><small>Camera</small><b id="camera">—</b></div><div><small>Phát hiện / Có XY / Đứng có XY</small><b id="count">—</b></div><div><small>Frame age</small><b id="age">—</b></div><div><small>Khung hình nhận / giây</small><b id="rate">—</b></div></div>
 <section class="layout">
 <article class="panel"><div class="panel-head"><h2>Camera trực tiếp</h2><div class="actions"><button id="mode" class="secondary" disabled>Ảnh gốc</button><button id="freeze" class="secondary" disabled>Vẽ lại ABCD</button></div></div>
+<p class="muted">Vàng · khuất chân &nbsp; (height) · ước lượng theo vai &nbsp; (hold) · giữ nhãn cũ &nbsp; sitting? · có dấu hiệu ngồi</p>
 <div class="camera-stage"><img id="image" alt="Camera USB" hidden><canvas id="calCanvas" hidden></canvas><span id="empty">Đang chờ camera…</span></div>
 <div class="panel-foot"><span id="frame">Frame —</span><span id="stamp">—</span></div>
 <div id="calbox" hidden><p>Đánh dấu bốn điểm đã đo trên cùng mặt sàn, theo thứ tự A → B → C → D. A là gốc tọa độ. Camera phải được cố định.</p>
@@ -28,7 +29,7 @@
 </section>
 </div>
 <canvas id="map" width="520" height="520" aria-label="Bản đồ tọa độ x y theo mét"></canvas>
-<ul class="map-legend" aria-label="Chú giải bản đồ"><li class="legend-camera">Camera</li><li class="legend-csi">CSI độc lập</li><li class="legend-fusion">Hợp nhất</li></ul>
+<ul class="map-legend" aria-label="Chú giải bản đồ"><li class="legend-camera">Camera · chỉ người đứng</li><li class="legend-csi">CSI độc lập</li><li class="legend-fusion">Hợp nhất</li></ul>
 <div class="panel-foot">A (0,0) · X theo A–B · Y theo A–D</div>
 <div class="table-wrap"><table><caption>Tọa độ camera</caption><thead><tr><th>Track ID</th><th>X (m)</th><th>Y (m)</th></tr></thead><tbody id="rows"><tr><td colspan="3">Chưa có dữ liệu</td></tr></tbody></table></div></article>
 </section>

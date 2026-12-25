@@ -1,5 +1,6 @@
 """Private AI HTTP service. It owns the camera, inference, calibration and database."""
 import base64
+import signal
 import os
 from pathlib import Path
 import threading
@@ -18,6 +19,7 @@ def handler_for(state,token):
                 snap=state.snapshot()
                 if path=="/health":
                     snap.pop("records",None)
+                    snap["camera_metrics"]=state.diagnostics()
                 return self.json(200,snap)
             if path=="/data":
                 try:
@@ -82,17 +84,27 @@ def main():
     if mode not in ("auto","bottom","center","ankles") or not 0<confidence<1 or not 1<=fps<=60:
         raise SystemExit("Invalid inference settings")
     state=State(os.getenv("RESULTS_DIR","results"),os.getenv("CALIBRATION_FILE","runtime/state/calibration.json"))
+    state.start_recorder()
     threading.Thread(target=capture_loop,args=(state,os.getenv("CAMERA_DEVICE","0" if os.name=="nt" else "/dev/video0"),
       int(os.getenv("CAMERA_WIDTH","1920")),int(os.getenv("CAMERA_HEIGHT","1080")),int(os.getenv("CAMERA_FPS","30"))),daemon=True).start()
-    threading.Thread(target=inference_loop,args=(state,str(model),os.getenv("INFERENCE_DEVICE","cpu"),confidence,mode,fps),daemon=True).start()
+    inference=threading.Thread(target=inference_loop,args=(state,str(model),os.getenv("INFERENCE_DEVICE","cpu"),confidence,mode,fps),daemon=True)
+    inference.start()
     server=Server((os.getenv("AI_BIND","127.0.0.1"),int(os.getenv("AI_PORT","8001"))),handler_for(state,token))
     print("AI ready; run",state.run_id,flush=True)
+    def terminate(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, terminate)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        state.stop.set(); server.server_close()
+        state.stop.set()
+        server.server_close()
+        with state.cv:
+            state.cv.notify_all()
+        inference.join(1)
+        state.recorder.close()
 
 if __name__=="__main__":
     main()

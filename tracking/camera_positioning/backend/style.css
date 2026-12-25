@@ -24,3 +24,14 @@
 .legend-fusion{--marker-color:var(--fusion-color)}
 .legend-fusion::before{width:13px;height:13px}
 .table-wrap caption{text-align:left;font-weight:650;padding:0 0 6px}
+
+.demo .map-legend{font-size:14px;font-weight:600;padding:4px 12px 8px;color:#23465f}
+.demo .camera-stage + .panel-foot{font-variant-numeric:tabular-nums}
+.demo .panel>.muted{margin:0 18px 12px;font-size:12px}
+.demo #map{max-width: min(58vh,100%);margin:auto}
+.demo .metrics div{padding:10px 16px}
+.demo main{padding-top:16px}
+
+.demo .demo-map-key{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:3px 18px 10px}
+.demo .demo-map-key .map-legend{padding:0;gap:14px}
+.demo .simulation-badge{display:inline-block;font-size:13px;font-weight:650;background:#e5efff;color:#1b4783;border:1px solid #b8d2f7;border-radius:8px;padding:5px 9px;white-space:nowrap}
